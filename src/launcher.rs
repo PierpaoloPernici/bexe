@@ -61,6 +61,16 @@ mod tests {
     }
 
     #[test]
+    fn example_leaves_python_selection_to_basalt() {
+        let config: BexeConfig = toml::from_str(include_str!("../bexe.example.toml")).unwrap();
+        assert!(
+            !command(&config, &preview(), &[])
+                .get_args()
+                .any(|arg| arg == "--python")
+        );
+    }
+
+    #[test]
     fn command_preserves_paths_and_forwarded_arguments() {
         let forwarded = vec![
             OsString::from("--port"),

@@ -1,4 +1,5 @@
 //! Ratatui rendering and the interactive picker event loop.
+mod contours;
 
 use crate::app::{Picker, PickerAction};
 use crate::config::{ConfigPreview, DiscoveredConfig};
@@ -11,6 +12,7 @@ use crossterm::terminal::{
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Constraint, Layout};
 use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Wrap};
 use ratatui::{Frame, Terminal};
 use std::io::{self, IsTerminal};
@@ -67,109 +69,227 @@ impl Drop for TerminalSession {
 }
 
 fn render(frame: &mut Frame, picker: &Picker) {
-    let chunks = Layout::vertical([
-        Constraint::Length(3),
-        Constraint::Min(5),
-        Constraint::Length(12),
-        Constraint::Length(2),
+    let mut area = frame.area();
+    let wide = area.width >= 90;
+    let width = area.width.min(116);
+    let rows = picker.entries().len().min(12) as u16;
+    let height = area
+        .height
+        .min(if wide { (2 * rows + 7).max(20) } else { 31 });
+    area.x += (area.width - width) / 2;
+    area.y += (area.height - height) / 2;
+    area.width = width;
+    area.height = height;
+    let compact = height < 18;
+    let [top, body, bottom] = Layout::vertical([
+        Constraint::Length(if compact { 1 } else { 3 }),
+        Constraint::Min(0),
+        Constraint::Length(if compact { 1 } else { 3 }),
     ])
-    .split(frame.area());
-
-    let header_text = if picker.searching() {
-        format!("Search: {}", picker.query())
-    } else if picker.query().is_empty() {
-        String::from("Select a Basalt configuration")
+    .areas(area);
+    let [left, right] = if wide {
+        Layout::horizontal([Constraint::Percentage(41), Constraint::Percentage(59)]).areas(body)
     } else {
-        format!("Filter: {}", picker.query())
+        Layout::vertical([Constraint::Percentage(44), Constraint::Percentage(56)]).areas(body)
     };
-    let header =
-        Paragraph::new(header_text).block(Block::default().borders(Borders::ALL).title("Bexe"));
-    frame.render_widget(header, chunks[0]);
-
+    let bold = Style::default().add_modifier(Modifier::BOLD);
+    let color = std::env::var_os("NO_COLOR").is_none_or(|v| v.is_empty());
+    let (accent, muted, selected, error) = if color {
+        (
+            bold.fg(Color::Rgb(255, 122, 61)),
+            Style::default().fg(Color::Rgb(154, 164, 173)),
+            Style::default().bg(Color::Rgb(30, 37, 43)),
+            bold.fg(Color::LightRed),
+        )
+    } else {
+        (
+            bold,
+            Style::default().add_modifier(Modifier::DIM),
+            bold.add_modifier(Modifier::REVERSED),
+            bold,
+        )
+    };
+    let mut rule = muted;
+    let mut launch = bold.add_modifier(Modifier::REVERSED);
+    if color {
+        let bg = Color::Rgb(9, 11, 13);
+        frame.render_widget(
+            Block::default().style(Style::default().bg(bg).fg(Color::Rgb(233, 236, 238))),
+            frame.area(),
+        );
+        contours::draw(frame, area);
+        rule = Style::default().fg(Color::Rgb(42, 51, 60));
+        launch = bold.bg(Color::Rgb(255, 122, 61)).fg(bg);
+    }
+    if !compact {
+        for y in [top.bottom() - 2, bottom.y] {
+            frame.render_widget(
+                Line::styled("─".repeat(width.into()), rule),
+                ratatui::layout::Rect::new(area.x, y, width, 1),
+            );
+        }
+    }
     let visible = picker.visible_indices();
-    let items: Vec<ListItem> = visible
-        .iter()
-        .map(|index| list_item(&picker.entries()[*index]))
-        .collect();
-    let list_height = chunks[1].height as usize;
-    let offset = picker
-        .selected()
-        .saturating_sub(list_height.saturating_sub(1));
-    let mut state = ListState::default()
-        .with_selected((!visible.is_empty()).then_some(picker.selected()))
-        .with_offset(offset);
-    let list = List::new(items)
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .title("Configurations"),
-        )
-        .highlight_style(
-            Style::default()
-                .bg(Color::DarkGray)
-                .add_modifier(Modifier::BOLD),
-        )
-        .highlight_symbol("> ");
-    frame.render_stateful_widget(list, chunks[1], &mut state);
-
-    let preview_text = match picker.selected_entry() {
-        Some(DiscoveredConfig::Valid(preview)) => preview_text(preview),
-        Some(DiscoveredConfig::Invalid { error, .. }) => {
-            format!("Invalid configuration\n{error}")
-        }
-        None => String::from("No matching configurations"),
-    };
-    let preview = Paragraph::new(preview_text)
-        .block(Block::default().borders(Borders::ALL).title("Preview"))
-        .wrap(Wrap { trim: false });
-    frame.render_widget(preview, chunks[2]);
-
-    let footer_text = if let Some(message) = picker.message() {
-        message.to_owned()
-    } else if picker.searching() {
-        String::from("Type to filter | Enter accept | Esc close search")
+    let title = if picker.searching() {
+        format!("/ {}▏", picker.query())
+    } else if !picker.query().is_empty() {
+        format!("Filter  {}", picker.query())
+    } else if width < 50 {
+        format!("Configs ({})", visible.len())
     } else {
-        String::from("/ search | Up/Down navigate | Enter launch | q quit")
+        format!("Basalt configurations ({})", visible.len())
     };
-    frame.render_widget(Paragraph::new(footer_text), chunks[3]);
-}
-
-fn list_item(entry: &DiscoveredConfig) -> ListItem<'_> {
-    match entry {
-        DiscoveredConfig::Valid(preview) => {
-            let name = file_name(&preview.path);
-            let models = preview
-                .models
-                .iter()
-                .map(|model| model.alias.clone().unwrap_or_else(|| model.model.clone()))
-                .collect::<Vec<_>>()
-                .join(", ");
-            ListItem::new(format!("{name} | {models}"))
-        }
-        DiscoveredConfig::Invalid { path, .. } => {
-            ListItem::new(format!("[invalid] {}", file_name(path)))
-        }
-    }
-}
-
-fn preview_text(preview: &ConfigPreview) -> String {
-    let mut text = format!(
-        "Path: {}\nHost: {}  Port: {}",
-        preview.path.display(),
-        available(&preview.host),
-        available(&preview.port)
+    let version = if color {
+        Style::default().fg(Color::Rgb(126, 137, 147))
+    } else {
+        muted
+    };
+    frame.render_widget(
+        Line::from(vec![
+            Span::styled(" ⬢ ", accent.remove_modifier(Modifier::BOLD)),
+            Span::styled("BEXE", bold),
+            Span::styled(
+                if width >= 40 {
+                    concat!("  v", env!("CARGO_PKG_VERSION"))
+                } else {
+                    ""
+                },
+                version,
+            ),
+            Span::styled("   │   ", rule),
+            Span::styled(title, muted),
+        ]),
+        top,
     );
-    for model in &preview.models {
-        text.push_str(&format!(
-            "\n\nModel: {}\n  path: {}\n  context: {} | kv: {} | gpu: {}",
-            model.alias.as_deref().unwrap_or(&model.model),
-            model.model,
-            available(&model.context),
-            available(&model.quantization),
-            available(&model.devices)
-        ));
+    let detail_rows = !compact && wide && left.height >= 8;
+    let items = visible.iter().enumerate().map(|(position, &index)| {
+        let (name, path, style) = match &picker.entries()[index] {
+            DiscoveredConfig::Valid(c) => {
+                let title = match c.models.as_slice() {
+                    [m] => model_name(m),
+                    [first, rest @ ..] => format!("{} + {} more", model_name(first), rest.len()),
+                    [] => file_name(&c.path),
+                };
+                (
+                    title,
+                    &c.path,
+                    if position == picker.selected() {
+                        accent
+                    } else {
+                        bold
+                    },
+                )
+            }
+            DiscoveredConfig::Invalid { path, .. } => {
+                (format!("! {}", file_name(path)), path, error)
+            }
+        };
+        let mut lines = vec![Line::styled(name, style)];
+        if detail_rows {
+            lines.push(Line::styled(file_name(path), muted));
+        }
+        ListItem::new(lines)
+    });
+    let mut state =
+        ListState::default().with_selected((!visible.is_empty()).then_some(picker.selected()));
+    let list = List::new(items)
+        .highlight_symbol(" › ")
+        .highlight_style(selected);
+    frame.render_stateful_widget(list, left, &mut state);
+
+    let mut lines = Vec::new();
+    match picker.selected_entry() {
+        Some(DiscoveredConfig::Valid(c)) => {
+            lines.push(Line::from(vec![
+                Span::styled("SERVER      ", muted),
+                Span::raw(format!("{}:{}", available(&c.host), available(&c.port))),
+            ]));
+            for m in &c.models {
+                if !compact {
+                    lines.push(Line::default());
+                }
+                if wide && !compact && c.models.len() == 1 {
+                    lines.extend([
+                        Line::styled("MODEL", muted),
+                        Line::styled(model_name(m), bold),
+                        Line::styled(m.model.as_str(), muted),
+                        Line::default(),
+                        Line::styled("CONTEXT           KV CACHE        GPU", muted),
+                        Line::from(vec![
+                            Span::styled(format!("{:<18}", available(&m.context)), accent),
+                            Span::styled(format!("{:<16}", available(&m.quantization)), bold),
+                            Span::styled(available(&m.devices), bold),
+                        ]),
+                    ]);
+                    continue;
+                }
+                lines.push(Line::styled(model_name(m), accent));
+                lines.push(Line::from(vec![
+                    Span::styled("Context ", muted),
+                    Span::raw(available(&m.context)),
+                    Span::styled("   KV ", muted),
+                    Span::raw(available(&m.quantization)),
+                    Span::styled("   GPU ", muted),
+                    Span::raw(available(&m.devices)),
+                ]));
+                lines.push(Line::styled(m.model.as_str(), muted));
+            }
+            if !compact {
+                lines.push(Line::default());
+            }
+            lines.push(Line::styled("CONFIGURATION", muted));
+            lines.push(Line::styled(c.path.display().to_string(), Style::default()));
+        }
+        Some(DiscoveredConfig::Invalid { error: reason, .. }) => {
+            lines.push(Line::styled("Invalid configuration", error));
+            lines.push(Line::raw(reason.as_str()));
+        }
+        None => lines.push(Line::raw("No matching configurations")),
     }
-    text
+    let block = Block::default()
+        .borders(if wide { Borders::NONE } else { Borders::TOP })
+        .border_style(rule)
+        .padding(ratatui::widgets::Padding::left(if wide { 3 } else { 1 }));
+    frame.render_widget(
+        Paragraph::new(lines)
+            .block(block)
+            .wrap(Wrap { trim: false }),
+        right,
+    );
+    let footer = if let Some(msg) = picker.message() {
+        Line::styled(msg, error)
+    } else if picker.searching() {
+        Line::from(" Enter  Apply    Esc  Close search")
+    } else if width < 54 {
+        Line::from(" ↑↓ Move  / Find  Enter Run  q Quit")
+    } else {
+        Line::from(vec![
+            Span::styled(" Enter  Launch ", launch),
+            Span::raw("    "),
+            Span::styled("↑↓ ", accent),
+            Span::raw("Navigate    "),
+            Span::styled("/ ", accent),
+            Span::raw("Search    "),
+            Span::styled("q ", accent),
+            Span::raw("Quit"),
+        ])
+    };
+    frame.render_widget(
+        footer,
+        ratatui::layout::Rect::new(
+            bottom.x,
+            bottom.bottom().saturating_sub(1),
+            bottom.width,
+            bottom.height.min(1),
+        ),
+    );
+}
+
+fn model_name(model: &crate::config::ModelPreview) -> String {
+    model.alias.clone().unwrap_or_else(|| {
+        let name = model.model.rsplit(['/', '\\']).next().unwrap_or_default();
+        name.strip_suffix(".basalt").unwrap_or(name).to_owned()
+    })
 }
 
 fn file_name(path: &std::path::Path) -> String {
@@ -216,9 +336,25 @@ mod tests {
             .iter()
             .map(|cell| cell.symbol())
             .collect::<String>();
-        assert!(text.contains("Bexe"));
+        assert_eq!(text.matches('⬢').count(), 1);
+        assert!(text.contains("⬢ BEXE"));
+        assert!(text.contains(concat!("BEXE  v", env!("CARGO_PKG_VERSION"))));
+        assert!(text.contains("Basalt configurations (1)"));
         assert!(text.contains("Test model"));
         assert!(text.contains("model.basalt"));
+    }
+
+    #[test]
+    fn label_without_alias_uses_only_the_pack_name() {
+        let DiscoveredConfig::Valid(mut entry) = valid_entry() else {
+            unreachable!()
+        };
+        let model = &mut entry.models[0];
+        model.alias = None;
+        for path in ["models/Test.v2.basalt", r"models\Test.v2.basalt"] {
+            model.model = path.into();
+            assert_eq!(model_name(model), "Test.v2");
+        }
     }
 
     #[test]
@@ -227,5 +363,21 @@ mod tests {
         let backend = TestBackend::new(40, 12);
         let mut terminal = Terminal::new(backend).unwrap();
         terminal.draw(|frame| render(frame, &picker)).unwrap();
+        let text = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect::<String>();
+        for label in [
+            "⬢ BEXE",
+            "Test model",
+            "127.0.0.1:8080",
+            "8192",
+            "Enter Run",
+        ] {
+            assert!(text.contains(label), "{text}");
+        }
     }
 }
