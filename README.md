@@ -1,9 +1,20 @@
-# Bexe
+<p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/bexe-logo-dark.png"><img src="assets/bexe-logo-light.png" alt="Bexe" width="420"></picture></p>
 
-Bexe launches [Basalt](https://github.com/jesdga95/basalt) and monitors it in your terminal.
-Search configurations, preview model settings, then press Enter to start
-`basalt serve`. Switch between server logs and request statistics while it runs.
-Bexe can also report session status to [Rex](https://www.superlogical.com/rex).
+**Your terminal cockpit for Basalt.**
+
+Pick. Launch. Monitor.
+
+Bexe is a lightweight terminal UI written in Rust for launching and monitoring [Basalt](https://github.com/jesdga95/basalt) inference servers.
+
+Browse configurations, preview model settings, launch inference servers and monitor live performance — all without leaving your terminal.
+
+- Interactive configuration picker
+- Live prefill and decode throughput
+- GPU and VRAM monitoring
+- Real-time server logs and request statistics
+- Graceful server shutdown
+- Script-friendly CLI
+- Optional Rex integration
 
 ## Quick start
 

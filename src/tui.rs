@@ -110,7 +110,7 @@ impl Drop for TerminalSession {
 
 fn branded<'a>(mut line: Line<'a>, width: u16, accent: Style, muted: Style) -> Line<'a> {
     let version = concat!("  v", env!("CARGO_PKG_VERSION"));
-    let quote = "Local models. Your rules.    ";
+    let quote = "Pick. Launch. Monitor.    ";
     let available = usize::from(width).saturating_sub(line.width());
     if available < 9 {
         return line;

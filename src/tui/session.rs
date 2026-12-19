@@ -719,7 +719,7 @@ mod tests {
                 "PREFILL",
                 "last 2 s",
                 "last request",
-                "Local models. Your rules.",
+                "Pick. Launch. Monitor.",
                 ":9000",
                 "⬢ BEXE",
             ] {
