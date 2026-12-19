@@ -9,9 +9,9 @@ describe planned behavior. Keep the roadmap current as features ship.
 
 ## Project boundaries
 
-- Read the parent project's AGENTS.md and CONTRIBUTING.md. Check the Basalt
-  implementation, documentation and tests in `../` before changing integrations.
-  Use `../run.sh` as the behavioral reference during migration.
+- Before changing integrations, read Basalt's AGENTS.md and CONTRIBUTING.md
+  and check its implementation, documentation and tests in a local checkout.
+  When available, use `../run.sh` as the migration reference.
 - Keep Bexe independent. Do not modify Basalt, its configurations or the
   original launcher without explicit authorization. Invoke Basalt directly.
 - Target Linux, Windows and macOS for Bexe. Local inference requires a
@@ -50,7 +50,7 @@ dependencies. Introduce modules as their responsibilities become necessary.
 | `cli` | Parse commands and preserve forwarded arguments |
 | `config` | Discover, read and summarize Basalt configurations |
 | `launcher` | Spawn, supervise, stop and reap the server |
-| `integration::rex` | Handle tab handoff, titles and status reports |
+| `integration::rex` | Emit titles and status reports in the current terminal |
 | `telemetry` | Read Basalt HTTP responses into typed snapshots |
 | `logs` | Collect both output streams and classify log records |
 | `app` | Own state and process input, lifecycle, log and telemetry events |
@@ -88,8 +88,7 @@ without breaking discovery. Leave full engine validation to Basalt.
 
 Show a searchable list with a preview of declared model, context, quantization,
 devices, host, port and path when available. Use arrows to navigate, / to
-search, Enter to launch and q to cancel. Select in the current terminal before
-opening Rex. Cancellation must leave no child or tab behind.
+search, Enter to launch and q to cancel. Cancellation must leave no child or tab behind.
 
 ### Process and Rex
 
@@ -140,7 +139,7 @@ Support arrow scrolling, End to resume following and Ctrl+C to stop.
 - Once the crate exists, run `cargo fmt --check`, `cargo clippy` and `cargo test`.
 - Test discovery with valid, commented, malformed and totals files. Cover
   selection, cancellation, argument boundaries, paths with spaces and overrides.
-- Use simulated children and Rex responses to test handoff, fallback, exit
+- Use simulated children and Rex responses to test status reports, exit
   codes, interruption, stream draining and terminal restoration.
 - Use mock HTTP responses for startup, ready, idle, generation, missing fields,
   multiple GPUs, authorization errors and outages. Verify that absent metrics

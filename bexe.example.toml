@@ -1,11 +1,14 @@
-# Copy to bexe.toml and adjust local paths.
-# Relative paths are resolved from basalt_root.
+# Copy to bexe.toml. The default assumes Bexe is inside the Basalt directory.
+# Set basalt_root relative to this file or use an absolute path.
 basalt_root = ".."
-basalt_exe = "bin/basalt"
-default_config = "basalt_config.json"
+
+# These paths are relative to basalt_root. Leave basalt_exe unset to use
+# bin/basalt on Unix or bin/basalt.exe on Windows.
+# basalt_exe = "bin/basalt"
 config_dir = "."
 config_pattern = "basalt_config*.json"
 api_key_file = ".api-key"
-# Basalt selects its own .venv by default. Uncomment to override.
+
+# Basalt selects its own Python environment unless overridden.
 # python = "python3"
 rex = "auto"

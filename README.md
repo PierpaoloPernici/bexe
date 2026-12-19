@@ -1,0 +1,141 @@
+# Bexe
+
+Bexe launches [Basalt](https://github.com/jesdga95/basalt) and monitors it in your terminal.
+Search configurations, preview model settings, then press Enter to start
+`basalt serve`. Switch between server logs and request statistics while it runs.
+Bexe can also report session status to [Rex](https://www.superlogical.com/rex).
+
+## Quick start
+
+Build from the repository root with Rust 1.88 or newer.
+
+```sh
+cargo install --locked --path .
+```
+
+Bexe targets Linux, Windows and macOS. You can build, test and preview
+configurations without Basalt, Rex or a GPU. Serving requires a working local
+[Basalt installation](https://basaltllm.com) on supported hardware and an OS
+supported by Basalt (Linux or Windows).
+
+Copy [bexe.example.toml](bexe.example.toml) to `bexe.toml` in your working
+directory. Set `basalt_root` to the directory containing Basalt's `bin/`.
+For example, if the two repositories are siblings and you run Bexe from
+its own repository, the entire file can be as short as
+
+```toml
+basalt_root = "../basalt"
+```
+
+Run `bexe list` to check discovery. By default Bexe looks for
+`basalt_config*.json` in the Basalt root. Before launching, put your API
+key on the first line of `.api-key` in that root. Keep the file private
+and outside version control.
+
+```sh
+bexe
+```
+
+Select a configuration with the arrow keys and press Enter. To skip the
+picker and override the port for one session, run
+
+```sh
+bexe run basalt_config.json -- --port 9000
+```
+
+## Commands
+
+| Command | Behavior |
+| --- | --- |
+| `bexe` | Open the interactive configuration picker (prints the list if not attached to a TTY) |
+| `bexe list` | Print discovered configurations and their declared previews |
+| `bexe run <config>` | Launch the specified Basalt configuration directly |
+| `bexe run <config> -- --port 9000` | Forward extra arguments unchanged to `basalt serve` |
+| `bexe --config <path> ...` | Use a specific `bexe.toml` file (global option) |
+
+For `bexe run`, relative configuration paths are searched in the current
+directory, then `config_dir`, then `basalt_root`. Absolute paths work directly.
+
+
+- When stdin and stdout are terminals, Bexe opens the supervised dashboard directly and exits with Basalt's exit status.
+- When noninteractive (piped or redirected), Bexe runs in plain mode, streaming both stdout and stderr directly and propagating the server exit status.
+- The effective API host and port come from forwarded CLI flags (`--host`, `--port`), then the configuration file, then Basalt's default port (`8080`).
+
+## Dashboard and controls
+
+During a session, the dashboard renders loading progress and active model status from `/health`, live decode and prefill rates (labeling previous request values when idle), active/queued/total requests, per-device GPU and VRAM meters reported by `/metrics`, bounded colorized server logs, and a **Stats** panel with recent request counts, best rates, and totals. Bexe respects `NO_COLOR`.
+
+Bexe reads hardware data only from Basalt. Missing readings stay unavailable.
+
+**Picker**
+
+| Key | Action |
+| --- | --- |
+| `↑` / `↓` | Move selection |
+| `/` | Enter search mode (`Enter` applies filter, `Esc` closes search) |
+| `Enter` | Launch selected configuration |
+| `q` / `Esc` / `Ctrl+C` | Cancel and exit |
+
+**Dashboard**
+
+| Key | Action |
+| --- | --- |
+| `Tab` / `Shift+Tab` / `L` | Switch between **Logs** and **Stats** without losing scroll position |
+| `↑` / `↓` / `PgUp` / `PgDn` | Scroll logs |
+| `End` | Resume following live logs |
+| `Ctrl+C` | Request shutdown (press a second time to force stop) |
+| `Enter` / `Esc` / `q` | Return to the picker (or exit after `bexe run`) once stopped |
+
+## Configuration
+
+Bexe reads `bexe.toml` from the current directory, then tries
+`bexe/bexe.toml` if the first file is absent. Use
+`bexe --config /path/to/bexe.toml list` to select a file explicitly.
+
+Relative `basalt_root` paths start at the TOML file's directory (default
+`..`). Relative executable, configuration and key file paths start at
+`basalt_root`.
+
+| Field | Description |
+| --- | --- |
+| `basalt_root` | Working directory used when spawning Basalt |
+| `basalt_exe` | Basalt executable path (default: `bin/basalt` or `bin/basalt.exe` on Windows) |
+| `default_config` | Accepted but currently has no effect on selection or launch |
+| `config_dir` | Directory scanned for Basalt configuration files |
+| `config_pattern` | Glob pattern for configuration discovery (`totals` files are excluded) |
+| `api_key_file` | Path passed to `--api-key-file` and read for authenticated `/metrics` requests |
+| `python` | Optional override passed as `--python` to Basalt |
+| `rex` | Rex status reporting mode: `auto` (default), `always`, or `never` |
+
+Bexe discovers JSON files matching `config_pattern` (default `basalt_config*.json`) and excludes `totals` files in any naming position. Its reader accepts UTF-8 BOMs and `//` line comments outside strings, and flags invalid configurations without stopping discovery. Full engine validation is left to Basalt.
+
+**Security:** keep API keys in `api_key_file`. Do not put API keys in Basalt JSON configurations or command-line arguments. Bexe forwards extra arguments and displays server output. Review logs before sharing them.
+
+## Rex integration
+
+Rex integration is optional and runs strictly inside the current terminal. Bexe never opens, closes, or moves Rex tabs or windows.
+
+Control sequences are written only when `TERM_PROGRAM=rex` and `rex` is not `"never"`:
+
+- **OSC 2 titles:** `basalt · starting`, `basalt · ready`, `basalt · stopped`, or `basalt · failed (<code>)`.
+- **OSC 7501 Program Status Protocol** (`app=log`, Base64 UTF-8 messages):
+  - `working` while serving on the effective address and port.
+  - `done` when Basalt exits with code `0`.
+  - `idle` on intentional interruption (exit codes `130` or `143`).
+  - `error` on start failures or other non-zero exit codes.
+
+Set `rex = "never"` in `bexe.toml` to disable all Rex escape sequences.
+
+## Development
+
+```sh
+cargo fmt --check
+cargo clippy --all-targets
+cargo test
+```
+
+**Coding agents:** read [AGENTS.md](AGENTS.md) before changing Bexe. It documents project boundaries, the hardware telemetry policy, architecture, and verification rules.
+
+## License
+
+[MIT](LICENSE)

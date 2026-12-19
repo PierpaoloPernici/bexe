@@ -427,7 +427,7 @@ mod tests {
     fn loads_toml_and_resolves_paths() {
         let temporary = tempdir().unwrap();
         let root = temporary.path().join("basalt");
-        let app = root.join("brunner");
+        let app = root.join("bexe");
         fs::create_dir_all(&root).unwrap();
         fs::create_dir_all(&app).unwrap();
         let file = app.join("bexe.toml");

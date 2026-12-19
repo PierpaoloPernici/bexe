@@ -161,9 +161,8 @@ fn default_config_path() -> PathBuf {
     if local.is_file() {
         return local;
     }
-    // The repository keeps Bexe in brunner beside the Basalt root. This
-    // fallback lets the root-level symlink work without another config file.
-    let nested = PathBuf::from("brunner").join("bexe.toml");
+    // Also check a `bexe/` subdirectory when invoked from the Basalt root.
+    let nested = PathBuf::from("bexe").join("bexe.toml");
     if nested.is_file() { nested } else { local }
 }
 
