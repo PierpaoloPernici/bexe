@@ -1,7 +1,8 @@
 pub mod app;
 pub mod config;
+pub mod integration;
 pub mod launcher;
 mod logs;
-mod platform;
+pub mod platform;
 mod telemetry;
 pub mod tui;

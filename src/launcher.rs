@@ -1,17 +1,68 @@
 //! Basalt process construction and direct local launches.
 
 use crate::config::{BexeConfig, ConfigPreview};
+use crate::integration::rex::RexReporter;
 use crate::{
     logs::{self, Logs},
     platform,
 };
 use std::ffi::OsString;
 use std::{
-    io,
+    io::{self, BufRead, BufReader, Write},
     process::{Child, Command, ExitStatus, Stdio},
-    sync::{Arc, Mutex},
-    time::Instant,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
+    time::{Duration, Instant},
 };
+
+/// Resolves the effective API host and port using forwarded CLI arguments,
+/// configuration values and Basalt's default port (8080).
+pub fn effective_endpoint(
+    preview: &ConfigPreview,
+    forwarded: &[OsString],
+) -> (Option<String>, u16) {
+    let mut host = preview.host.clone();
+    let mut port = preview
+        .port
+        .as_deref()
+        .and_then(|value| value.parse::<u16>().ok())
+        .unwrap_or(8080);
+
+    let mut index = 0;
+    while index < forwarded.len() {
+        let arg = forwarded[index].to_string_lossy();
+        if arg == "--" {
+            break;
+        }
+        if arg == "--host" {
+            if let Some(value) = forwarded.get(index + 1) {
+                host = Some(value.to_string_lossy().into_owned());
+                index += 2;
+                continue;
+            }
+        } else if let Some(value) = arg.strip_prefix("--host=") {
+            host = Some(value.to_owned());
+        } else if arg == "--port" {
+            if let Some(value) = forwarded.get(index + 1) {
+                if let Ok(parsed) = value.to_string_lossy().parse::<u16>() {
+                    port = parsed;
+                }
+                index += 2;
+                continue;
+            }
+        } else if let Some(value) = arg.strip_prefix("--port=") {
+            if let Ok(parsed) = value.parse::<u16>() {
+                port = parsed;
+            }
+        }
+        index += 1;
+    }
+
+    (host, port)
+}
 
 /// Builds the Basalt command without reading the API key file. Forwarded
 /// arguments are appended unchanged.
@@ -31,6 +82,126 @@ pub fn command(config: &BexeConfig, preview: &ConfigPreview, forwarded: &[OsStri
     command
 }
 
+/// Runs Basalt directly without the TUI, forwarding both output streams and
+/// reporting Rex lifecycle updates when enabled.
+pub fn run_plain(
+    config: &BexeConfig,
+    preview: &ConfigPreview,
+    forwarded: &[OsString],
+    shutdown: &platform::Shutdown,
+    rex: &mut RexReporter,
+) -> io::Result<i32> {
+    let (host, port) = effective_endpoint(preview, forwarded);
+    let mut cmd = command(config, preview, forwarded);
+    let stdout = Arc::new(Mutex::new(io::stdout()));
+    let stderr = Arc::new(Mutex::new(io::stderr()));
+    let mut osc = io::stdout();
+    run_plain_command(
+        &mut cmd,
+        host.as_deref(),
+        port,
+        shutdown,
+        rex,
+        stdout,
+        stderr,
+        &mut osc,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_plain_command<O, E, R>(
+    cmd: &mut Command,
+    host: Option<&str>,
+    port: u16,
+    shutdown: &platform::Shutdown,
+    rex: &mut RexReporter,
+    stdout_out: Arc<Mutex<O>>,
+    stderr_out: Arc<Mutex<E>>,
+    osc_out: &mut R,
+) -> io::Result<i32>
+where
+    O: Write + Send + 'static,
+    E: Write + Send + 'static,
+    R: Write,
+{
+    rex.write_start_serving(osc_out, host, port);
+    platform::isolate(cmd);
+    let mut child = match cmd
+        .env("PYTHONUNBUFFERED", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(error) => {
+            rex.write_start_failure(osc_out, &error);
+            return Err(error);
+        }
+    };
+
+    let ready = Arc::new(AtomicBool::new(false));
+    let out_reader = forward_stream(child.stdout.take().unwrap(), stdout_out, ready.clone());
+    let err_reader = forward_stream(child.stderr.take().unwrap(), stderr_out, ready.clone());
+
+    let mut stopping: Option<Instant> = None;
+    let status = loop {
+        if ready.load(Ordering::Relaxed) {
+            rex.write_mark_ready(osc_out);
+        }
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        let timed_out = stopping.is_some_and(|t| t.elapsed() > Duration::from_secs(10));
+        if timed_out || (shutdown.requested() && stopping.is_none()) {
+            let _ = platform::stop(&mut child, stopping.is_some());
+            stopping = Some(Instant::now());
+        }
+        thread::sleep(Duration::from_millis(50));
+    };
+
+    let _ = out_reader.join();
+    let _ = err_reader.join();
+    if ready.load(Ordering::Relaxed) {
+        rex.write_mark_ready(osc_out);
+    }
+
+    let code = platform::exit_code(status);
+    rex.write_exit(osc_out, code);
+    Ok(code)
+}
+
+fn forward_stream<R, W>(
+    input: R,
+    output: Arc<Mutex<W>>,
+    ready: Arc<AtomicBool>,
+) -> thread::JoinHandle<()>
+where
+    R: io::Read + Send + 'static,
+    W: Write + Send + 'static,
+{
+    thread::spawn(move || {
+        let mut reader = BufReader::new(input);
+        let mut line = Vec::new();
+        while let Ok(read) = reader.read_until(b'\n', &mut line) {
+            if read == 0 {
+                break;
+            }
+            if !ready.load(Ordering::Relaxed) {
+                let text = String::from_utf8_lossy(&line);
+                if text.starts_with("[server] ready ") {
+                    ready.store(true, Ordering::Relaxed);
+                }
+            }
+            if let Ok(mut out) = output.lock() {
+                let _ = out.write_all(&line);
+                let _ = out.flush();
+            }
+            line.clear();
+        }
+    })
+}
+
 pub(crate) struct Server {
     child: Child,
     readers: Vec<std::thread::JoinHandle<()>>,
@@ -41,9 +212,10 @@ impl Server {
     pub(crate) fn start(
         config: &BexeConfig,
         preview: &ConfigPreview,
+        forwarded: &[OsString],
         logs: &Arc<Mutex<Logs>>,
     ) -> io::Result<Self> {
-        let mut command = command(config, preview, &[]);
+        let mut command = command(config, preview, forwarded);
         Self::spawn(&mut command, logs)
     }
 
@@ -179,5 +351,145 @@ mod tests {
         let logs = logs.lock().unwrap();
         assert!(logs.lines.iter().any(|s| s == "output"));
         assert!(logs.lines.iter().any(|s| s == "diagnostic"));
+    }
+
+    #[test]
+    fn effective_endpoint_respects_precedence_and_separator() {
+        let preview = ConfigPreview {
+            path: PathBuf::from("basalt_config.json"),
+            host: Some("127.0.0.1".to_owned()),
+            port: Some("8100".to_owned()),
+            models: Vec::new(),
+        };
+        assert_eq!(
+            effective_endpoint(&preview, &[]),
+            (Some("127.0.0.1".to_owned()), 8100)
+        );
+        let default_preview = ConfigPreview {
+            path: PathBuf::from("basalt_config.json"),
+            host: None,
+            port: None,
+            models: Vec::new(),
+        };
+        assert_eq!(effective_endpoint(&default_preview, &[]), (None, 8080));
+
+        let forwarded = vec![
+            OsString::from("--host"),
+            OsString::from("0.0.0.0"),
+            OsString::from("--port"),
+            OsString::from("9000"),
+            OsString::from("--port=9100"),
+            OsString::from("--host=10.0.0.2"),
+            OsString::from("--"),
+            OsString::from("--port"),
+            OsString::from("9999"),
+            OsString::from("--host=ignored"),
+        ];
+        assert_eq!(
+            effective_endpoint(&preview, &forwarded),
+            (Some("10.0.0.2".to_owned()), 9100)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_plain_drains_streams_propagates_codes_and_emits_osc_only_in_rex() {
+        use crate::integration::rex::RexEnv;
+
+        let shutdown = platform::Shutdown::new().unwrap();
+        let make_env = |term: Option<&str>| RexEnv {
+            term_program: term.map(str::to_owned),
+        };
+
+        // Inside Rex: emits starting, working, ready, stopped/done on exit 0.
+        let mut cmd = Command::new("sh");
+        cmd.args([
+            "-c",
+            "echo '[server] ready http://localhost:9000'; echo errline >&2; exit 0",
+        ]);
+        let stdout = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let stderr = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let mut osc = Vec::new();
+        let mut rex = RexReporter::new(RexMode::Auto, make_env(Some("rex")));
+        let code = run_plain_command(
+            &mut cmd,
+            Some("0.0.0.0"),
+            9000,
+            &shutdown,
+            &mut rex,
+            stdout.clone(),
+            stderr.clone(),
+            &mut osc,
+        )
+        .unwrap();
+        assert_eq!(code, 0);
+        assert!(String::from_utf8_lossy(&stdout.lock().unwrap()).contains("[server] ready "));
+        assert!(String::from_utf8_lossy(&stderr.lock().unwrap()).contains("errline"));
+        let osc_text = String::from_utf8(osc).unwrap();
+        assert!(osc_text.contains("\x1b]2;basalt \u{00b7} starting\x07"));
+        assert!(osc_text.contains("\x1b]7501;state=working:app=log:msg="));
+        assert!(osc_text.contains("\x1b]2;basalt \u{00b7} ready\x07"));
+        assert!(osc_text.contains("\x1b]2;basalt \u{00b7} stopped\x07"));
+        assert!(osc_text.contains("\x1b]7501;state=done:app=log:msg="));
+
+        // Outside Rex: no OSC sequences, exit code 7 propagated.
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "echo out; exit 7"]);
+        let stdout = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let stderr = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let mut osc = Vec::new();
+        let mut rex = RexReporter::new(RexMode::Auto, make_env(None));
+        let code = run_plain_command(
+            &mut cmd, None, 8080, &shutdown, &mut rex, stdout, stderr, &mut osc,
+        )
+        .unwrap();
+        assert_eq!(code, 7);
+        assert!(osc.is_empty());
+
+        // Exit code 130 maps to idle.
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "exit 130"]);
+        let mut osc = Vec::new();
+        let mut rex = RexReporter::new(RexMode::Auto, make_env(Some("rex")));
+        let code = run_plain_command(
+            &mut cmd,
+            None,
+            8080,
+            &shutdown,
+            &mut rex,
+            Arc::new(Mutex::new(Vec::new())),
+            Arc::new(Mutex::new(Vec::new())),
+            &mut osc,
+        )
+        .unwrap();
+        assert_eq!(code, 130);
+        assert!(
+            String::from_utf8(osc)
+                .unwrap()
+                .contains("state=idle:app=log:")
+        );
+
+        // Signal termination (SIGTERM -> 143) maps to idle.
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "kill -TERM $$"]);
+        let mut osc = Vec::new();
+        let mut rex = RexReporter::new(RexMode::Auto, make_env(Some("rex")));
+        let code = run_plain_command(
+            &mut cmd,
+            None,
+            8080,
+            &shutdown,
+            &mut rex,
+            Arc::new(Mutex::new(Vec::new())),
+            Arc::new(Mutex::new(Vec::new())),
+            &mut osc,
+        )
+        .unwrap();
+        assert_eq!(code, 143);
+        assert!(
+            String::from_utf8(osc)
+                .unwrap()
+                .contains("state=idle:app=log:")
+        );
     }
 }

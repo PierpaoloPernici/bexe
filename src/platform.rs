@@ -1,7 +1,29 @@
 use std::{
     io,
-    process::{Child, Command},
+    process::{Child, Command, ExitCode, ExitStatus},
 };
+
+pub fn exit_code(status: ExitStatus) -> i32 {
+    if let Some(code) = status.code() {
+        return code;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(signal) = status.signal() {
+            return 128 + signal;
+        }
+    }
+    1
+}
+
+pub fn to_process_exit_code(code: i32) -> ExitCode {
+    if code == 0 {
+        return ExitCode::SUCCESS;
+    }
+    let byte = (code & 0xff) as u8;
+    ExitCode::from(if byte == 0 { 1 } else { byte })
+}
 
 #[cfg(unix)]
 pub fn isolate(command: &mut Command) {

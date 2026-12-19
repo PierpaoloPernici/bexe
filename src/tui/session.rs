@@ -1,13 +1,15 @@
 use super::*;
 use crate::{
     config::BexeConfig,
-    launcher::Server,
+    integration::rex::RexReporter,
+    launcher::{self, Server},
     logs::Logs,
     platform,
     telemetry::{Monitor, Snapshot},
 };
 use crossterm::event::{KeyCode, KeyEventKind, KeyModifiers};
 use std::{
+    ffi::OsString,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -19,7 +21,6 @@ enum Panel {
     Stats,
 }
 
-#[derive(Default)]
 struct View {
     background: contours::Background,
     snapshot: Snapshot,
@@ -31,23 +32,55 @@ struct View {
     stopping: bool,
     generation: usize,
     completed_at: Option<Instant>,
+    effective_port: Option<String>,
+    return_to_picker: bool,
+}
+
+impl Default for View {
+    fn default() -> Self {
+        Self {
+            background: contours::Background::default(),
+            snapshot: Snapshot::default(),
+            elapsed: 0,
+            status: None,
+            offset: 0,
+            panel: Panel::default(),
+            count: 0,
+            stopping: false,
+            generation: 0,
+            completed_at: None,
+            effective_port: None,
+            return_to_picker: true,
+        }
+    }
 }
 
 pub(super) fn run(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     config: &BexeConfig,
     preview: &ConfigPreview,
+    forwarded: &[OsString],
     shutdown: &platform::Shutdown,
-) -> io::Result<()> {
+    rex: &mut RexReporter,
+    return_to_picker: bool,
+) -> io::Result<i32> {
     let logs = Arc::new(Mutex::new(Logs::default()));
-    let mut view = View::default();
-    let mut server = match Server::start(config, preview, &logs) {
+    let (effective_host, effective_port) = launcher::effective_endpoint(preview, forwarded);
+    let mut view = View {
+        effective_port: Some(effective_port.to_string()),
+        return_to_picker,
+        ..Default::default()
+    };
+    rex.start_serving(effective_host.as_deref(), effective_port);
+    let mut exit_code = 1;
+    let mut server = match Server::start(config, preview, forwarded, &logs) {
         Ok(server) => Some(server),
         Err(e) => {
             logs.lock()
                 .unwrap()
                 .push(format!("basalt launch: error: {e}"));
             view.status = Some("Failed to start".into());
+            rex.report_start_failure(&e);
             None
         }
     };
@@ -58,6 +91,8 @@ pub(super) fn run(
         if let Some(process) = server.as_mut() {
             view.elapsed = start.elapsed().as_secs();
             if let Some(exit) = process.finished()? {
+                let code = platform::exit_code(exit);
+                exit_code = code;
                 view.status = Some(if view.stopping || exit.success() {
                     "Stopped".into()
                 } else {
@@ -67,32 +102,31 @@ pub(super) fn run(
                 server = None;
                 monitor = None;
                 view.snapshot = Snapshot::default();
+                rex.report_exit(code);
             } else if process.timed_out() || (shutdown.requested() && !view.stopping) {
                 process.stop()?;
                 view.stopping = true;
             }
         }
         if shutdown.requested() && server.is_none() {
-            return Ok(());
+            return Ok(exit_code);
         }
-        {
+        let log_ready = {
             let log = logs.lock().unwrap();
             if server.is_some() && monitor.is_none() && log.ready {
-                let port = preview
-                    .port
-                    .as_deref()
-                    .unwrap_or("8080")
-                    .parse()
-                    .unwrap_or(8080);
                 monitor = Some(Monitor::start(
-                    preview.host.as_deref(),
-                    port,
+                    effective_host.as_deref(),
+                    effective_port,
                     config.api_key_file.clone(),
                 ));
             }
-        }
+            log.ready
+        };
         if let Some(sample) = monitor.as_ref().and_then(Monitor::latest) {
             view.snapshot = sample;
+        }
+        if log_ready || view.snapshot.health.as_ref().is_some_and(|h| h.loaded) {
+            rex.mark_ready();
         }
         terminal.draw(|frame| draw(frame, preview, &mut view, &logs.lock().unwrap()))?;
         if !event::poll(Duration::from_millis(100))? {
@@ -105,13 +139,15 @@ pub(super) fn run(
             continue;
         }
         match key.code {
-            KeyCode::Enter | KeyCode::Esc | KeyCode::Char('q') if server.is_none() => return Ok(()),
+            KeyCode::Enter | KeyCode::Esc | KeyCode::Char('q') if server.is_none() => {
+                return Ok(exit_code);
+            }
             KeyCode::Char('c')
                 if key.modifiers.contains(KeyModifiers::CONTROL)
                     && key.kind == KeyEventKind::Press =>
             {
                 let Some(process) = server.as_mut() else {
-                    return Ok(());
+                    return Ok(exit_code);
                 };
                 process.stop()?;
                 view.stopping = true;
@@ -220,7 +256,11 @@ fn draw(frame: &mut Frame, preview: &ConfigPreview, view: &mut View, logs: &Logs
         .or_else(|| preview.models.first().map(model_name))
         .unwrap_or_else(|| file_name(&preview.path));
     let sec = view.elapsed;
-    let port = preview.port.as_deref().unwrap_or("8080");
+    let port = view
+        .effective_port
+        .as_deref()
+        .or(preview.port.as_deref())
+        .unwrap_or("8080");
     let status_style = if matches!(state.as_str(), "Loaded" | "Ready") {
         tint(Color::Rgb(163, 184, 75)).add_modifier(Modifier::BOLD)
     } else {
@@ -484,7 +524,11 @@ fn draw(frame: &mut Frame, preview: &ConfigPreview, view: &mut View, logs: &Logs
         frame.render_widget(List::new(rows), body);
     }
     let keys = if view.status.is_some() {
-        " Enter  Back to configurations"
+        if view.return_to_picker {
+            " Enter  Back to configurations"
+        } else {
+            " Enter  Exit"
+        }
     } else if view.stopping {
         " Ctrl+C  Force stop"
     } else {

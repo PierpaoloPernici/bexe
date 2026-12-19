@@ -68,8 +68,9 @@ dashboard shows server logs, health and metrics. Ctrl+C requests shutdown,
 a second Ctrl+C forces it, and Enter returns to the picker after exit.
 Tab or L switches between Logs and Stats without losing scroll position.
 Decode and prefill use the web console's live rates
-and label previous request values when idle. Direct CLI launches and automatic
-Rex tab handoff remain planned.
+and label previous request values when idle. Direct CLI launches (`bexe run`),
+noninteractive plain output and status-only Rex integration (OSC 2 titles and
+OSC 7501 status reports in the current terminal) are implemented.
 
 ### Commands and selection
 
@@ -98,10 +99,8 @@ opening Rex. Cancellation must leave no child or tab behind.
   using Basalt's CLI, configuration and default precedence.
 - Keep secrets out of arguments, Rex environment records, logs and diagnostics.
   Use the key file for authenticated requests. Never commit credentials.
-- Inside Rex, hand off the resolved selection once through `rex run`, keep the
-  tab open and return the caller's prompt immediately. Guard against recursion.
-  Move the new tab to index 1 on a best-effort basis. Run locally if handoff
-  fails or Rex is absent. Emit Rex control sequences only inside Rex.
+- Inside Rex, run in the current terminal without opening, closing or moving
+  tabs or windows. Emit Rex control sequences only inside Rex.
 - Preserve OSC 2 titles and OSC 7501 reports with app ID `log` and Base64
   UTF-8 messages. Report working during serving, done on success, idle on
   intentional interruption (130 or 143), and error on other failures.

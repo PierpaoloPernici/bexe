@@ -5,7 +5,8 @@ mod speeds;
 mod stats;
 
 use crate::app::{Picker, PickerAction};
-use crate::config::{ConfigPreview, DiscoveredConfig};
+use crate::config::{BexeConfig, ConfigPreview, DiscoveredConfig};
+use crate::integration::rex::RexReporter;
 use crossterm::cursor::Show;
 use crossterm::event::{self, Event};
 use crossterm::execute;
@@ -18,11 +19,39 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Wrap};
 use ratatui::{Frame, Terminal};
+use std::ffi::OsString;
 use std::io::{self, IsTerminal};
+
+/// Runs a single supervised Basalt dashboard session and returns its exit code.
+pub fn run_session(
+    config: &BexeConfig,
+    preview: &ConfigPreview,
+    forwarded: &[OsString],
+    rex: &mut RexReporter,
+) -> io::Result<i32> {
+    let shutdown = crate::platform::Shutdown::new()?;
+    let _session = TerminalSession::new()?;
+    let backend = CrosstermBackend::new(io::stdout());
+    let mut terminal = Terminal::new(backend)?;
+    terminal.clear()?;
+    session::run(
+        &mut terminal,
+        config,
+        preview,
+        forwarded,
+        &shutdown,
+        rex,
+        false,
+    )
+}
 
 /// Runs the picker only when both input and output are terminals. The caller
 /// can use the plain list for noninteractive invocations.
-pub fn run(config: &crate::config::BexeConfig, entries: Vec<DiscoveredConfig>) -> io::Result<()> {
+pub fn run(
+    config: &BexeConfig,
+    entries: Vec<DiscoveredConfig>,
+    rex: &mut RexReporter,
+) -> io::Result<()> {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return Ok(());
     }
@@ -47,7 +76,7 @@ pub fn run(config: &crate::config::BexeConfig, entries: Vec<DiscoveredConfig>) -
                     return Ok(());
                 }
                 PickerAction::Launch(preview) => {
-                    session::run(&mut terminal, config, &preview, &shutdown)?;
+                    session::run(&mut terminal, config, &preview, &[], &shutdown, rex, true)?;
                     if shutdown.requested() {
                         return Ok(());
                     }
