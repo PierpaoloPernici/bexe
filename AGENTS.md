@@ -63,6 +63,14 @@ streams while scrolling or waiting for HTTP. Avoid speculative abstractions.
 
 ## Milestone 1 — Interactive launcher
 
+The picker launches a supervised Basalt session in the same terminal. The
+dashboard shows server logs, health and metrics. Ctrl+C requests shutdown,
+a second Ctrl+C forces it, and Enter returns to the picker after exit.
+Tab or L switches between Logs and Stats without losing scroll position.
+Decode and prefill use the web console's live rates
+and label previous request values when idle. Direct CLI launches and automatic
+Rex tab handoff remain planned.
+
 ### Commands and selection
 
 | Command | Behavior |
@@ -111,6 +119,7 @@ opening Rex. Cancellation must leave no child or tab behind.
 | Generation | Current tokens per second from `/metrics` |
 | GPU and VRAM | Per-device utilization and used/total memory from `/metrics` |
 | Logs | Colorized server stdout and stderr with bounded scrollback |
+| Stats | Recent request token counts, last request, best rates and totals from `/metrics` |
 
 Use the effective API listener. Distinguish HTTP availability from model
 readiness using the health payload. Handle startup 503 responses, lazy loading,

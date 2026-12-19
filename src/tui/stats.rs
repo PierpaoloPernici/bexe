@@ -1,0 +1,206 @@
+use super::*;
+use crate::telemetry::{Metrics, Request};
+use ratatui::layout::Rect;
+
+fn read(prompt: Option<u64>, reused: Option<u64>) -> Option<u64> {
+    prompt?.checked_sub(reused?)
+}
+
+fn rate(tokens: Option<u64>, ms: Option<f64>) -> Option<f64> {
+    Some(tokens? as f64 * 1000. / ms.filter(|v| *v > 0.)?)
+}
+
+pub(super) fn draw(
+    frame: &mut Frame,
+    area: Rect,
+    metrics: Option<&Metrics>,
+    accent: Style,
+    muted: Style,
+) {
+    let Some(m) = metrics else {
+        frame.render_widget(Line::styled("Stats unavailable", muted), area);
+        return;
+    };
+    let (last, totals) = if area.width >= 98 && area.height >= 6 {
+        let [chart, last, totals] = Layout::horizontal([
+            Constraint::Fill(4),
+            Constraint::Fill(3),
+            Constraint::Fill(3),
+        ])
+        .spacing(3)
+        .areas(area);
+        bars(frame, chart, &m.requests, accent, muted);
+        (last, totals)
+    } else if area.width >= 48 {
+        Layout::horizontal([Constraint::Fill(1); 2])
+            .spacing(2)
+            .areas::<2>(area)
+            .into()
+    } else {
+        Layout::vertical([Constraint::Length(8), Constraint::Min(0)])
+            .areas::<2>(area)
+            .into()
+    };
+
+    let count = |n: Option<u64>| n.map(|v| v.to_string());
+    let speed = |v: Option<f64>| v.map(|v| format!("{v:.1} tok/s"));
+    let seconds = |v: Option<f64>| v.map(|v| format!("{:.2} s", v / 1000.));
+    let r = m.requests.first();
+    let cache = r.and_then(|r| {
+        let total = r.prompt_tokens.filter(|n| *n > 0)?;
+        Some(format!("{:.0}%", r.reused? as f64 * 100. / total as f64))
+    });
+    let prefill = m.best.prefill.as_ref().and_then(|b| b.tok_s);
+    let best = prefill.or_else(|| m.recent_prefill());
+    let mut column = |area: Rect, title: &str, rows: &[(&str, Option<String>)]| {
+        let mut lines = vec![Line::styled(title, accent)];
+        for (label, value) in rows {
+            let value = value.as_deref().unwrap_or("—");
+            let space = (area.width as usize).saturating_sub(label.len() + value.chars().count());
+            lines.push(Line::from(vec![
+                Span::styled(*label, muted),
+                Span::raw(" ".repeat(space.max(1))),
+                Span::raw(value),
+            ]));
+        }
+        frame.render_widget(Paragraph::new(lines), area);
+    };
+    column(
+        last,
+        "LAST REQUEST",
+        &[
+            ("Prompt", count(r.and_then(|r| r.prompt_tokens))),
+            ("Generated", count(r.and_then(|r| r.output_tokens))),
+            ("Cache hit", cache),
+            ("Read time", seconds(r.and_then(|r| r.prompt_ms))),
+            ("Decode", speed(r.and_then(|r| r.decode_tok_s))),
+            (
+                "Best decode",
+                speed(m.best.decode.as_ref().and_then(|b| b.tok_s)),
+            ),
+            (
+                if prefill.is_some() {
+                    "Best prefill"
+                } else {
+                    "Recent prefill"
+                },
+                speed(best),
+            ),
+        ],
+    );
+    let t = &m.totals;
+    column(
+        totals,
+        "TOTALS",
+        &[
+            ("Requests", count(t.requests)),
+            ("Written", count(t.written)),
+            ("Prompt", count(t.prompt)),
+            ("Reused", count(t.reused)),
+            ("Avg decode", speed(rate(t.written, t.decode_ms))),
+            (
+                "Avg read",
+                speed(rate(read(t.prompt, t.reused), t.prompt_ms)),
+            ),
+            ("Reading", seconds(t.prompt_ms)),
+            ("Generating", seconds(t.decode_ms)),
+        ],
+    );
+}
+
+fn bars(frame: &mut Frame, area: Rect, requests: &[Request], accent: Style, muted: Style) {
+    let samples: Vec<_> = requests
+        .iter()
+        .take(24.min(area.width as usize / 2))
+        .rev()
+        .map(|r| read(r.prompt_tokens, r.reused).zip(r.output_tokens))
+        .collect();
+    let mut lines = vec![
+        Line::styled(
+            format!("TOKENS PER REQUEST   Last {}", samples.len()),
+            accent,
+        ),
+        Line::from(vec![
+            Span::styled("▒ Prompt read   ", muted),
+            Span::styled("█ Generated", accent),
+        ]),
+    ];
+    if samples.is_empty() {
+        lines.push(Line::styled("No requests yet", muted));
+    } else {
+        let max_tokens = samples
+            .iter()
+            .flatten()
+            .map(|(p, g)| p.saturating_add(*g))
+            .max()
+            .unwrap_or(0);
+        let peak = max_tokens.max(1);
+        let height = area.height - 3;
+        let width = area.width as usize;
+        for y in (1..=height).rev() {
+            let mut line = Line::default();
+            for (i, sample) in samples.iter().enumerate() {
+                let w = (i + 1) * width / samples.len() - i * width / samples.len() - 1;
+                let scale = |n: u64| (n as u128 * height as u128).div_ceil(peak as u128);
+                let (glyph, style) = match sample {
+                    Some((p, g)) if *g == 0 && scale(*p) >= y as u128 => ("▒", muted),
+                    Some((p, _))
+                        if (*p as u128 * height as u128 + peak as u128 / 2) / peak as u128
+                            >= y as u128 =>
+                    {
+                        ("▒", muted)
+                    }
+                    Some((p, g)) if scale(p.saturating_add(*g)) >= y as u128 => ("█", accent),
+                    None if y == 1 => ("─", muted),
+                    _ => (" ", muted),
+                };
+                line.push_span(Span::styled(glyph.repeat(w) + " ", style));
+            }
+            lines.push(line);
+        }
+        lines.push(Line::styled(
+            format!(
+                "Oldest{:^w$}Latest",
+                if max_tokens > 0 {
+                    format!("Peak {max_tokens}")
+                } else {
+                    String::new()
+                },
+                w = width - 12
+            ),
+            muted,
+        ));
+    }
+    frame.render_widget(Paragraph::new(lines), area);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::backend::TestBackend;
+
+    #[test]
+    fn read_rate_excludes_cached_tokens_and_requires_timing() {
+        assert_eq!(rate(read(Some(1200), Some(200)), Some(500.)), Some(2000.));
+        assert_eq!(rate(Some(100), Some(0.)), None);
+        assert_eq!(read(Some(100), None), None);
+    }
+
+    #[test]
+    fn renders_recent_requests_oldest_first() {
+        let m: Metrics = serde_json::from_str(
+            r#"{"requests":[
+            {"prompt_tokens":50,"reused":50,"output_tokens":100},
+            {"prompt_tokens":100,"reused":0,"output_tokens":0}
+        ]}"#,
+        )
+        .unwrap();
+        let mut terminal = Terminal::new(TestBackend::new(120, 12)).unwrap();
+        terminal
+            .draw(|f| draw(f, f.area(), Some(&m), Style::default(), Style::default()))
+            .unwrap();
+        let b = terminal.backend().buffer();
+        assert_eq!(b[(0, 3)].symbol(), "▒");
+        assert_eq!(b[(25, 3)].symbol(), "█");
+    }
+}

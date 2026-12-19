@@ -2,11 +2,41 @@
 use ratatui::{Frame, layout::Rect, style::Color};
 
 pub(super) fn draw(frame: &mut Frame, panel: Rect) {
-    let screen = frame.area();
-    if screen.width - panel.width < 18 && screen.height - panel.height < 10 {
-        return;
+    paint(frame, &pattern(frame.area(), panel));
+}
+
+#[derive(Default)]
+pub(super) struct Background {
+    screen: Rect,
+    panel: Rect,
+    dots: Vec<Dot>,
+}
+
+impl Background {
+    pub(super) fn draw(&mut self, frame: &mut Frame, panel: Rect) {
+        if self.screen != frame.area() || self.panel != panel {
+            self.screen = frame.area();
+            self.panel = panel;
+            self.dots = pattern(self.screen, panel);
+        }
+        paint(frame, &self.dots);
     }
+}
+
+type Dot = ((u16, u16), char, Color);
+
+fn paint(frame: &mut Frame, dots: &[Dot]) {
     let buffer = frame.buffer_mut();
+    for &(pos, symbol, color) in dots {
+        buffer[pos].set_char(symbol).set_fg(color);
+    }
+}
+
+fn pattern(screen: Rect, panel: Rect) -> Vec<Dot> {
+    let mut result = Vec::new();
+    if screen.width - panel.width < 18 && screen.height - panel.height < 10 {
+        return result;
+    }
     for y in screen.top()..screen.bottom() {
         for x in screen.left()..screen.right() {
             let dx = panel
@@ -49,11 +79,14 @@ pub(super) fn draw(frame: &mut Frame, panel: Rect) {
                 _ => (43., 53., 62.),
             };
             let tint = |base: f32, target: f32| (base + (target - base) * fade) as u8;
-            buffer[(x, y)]
-                .set_char(char::from_u32(0x2800 + dots).unwrap())
-                .set_fg(Color::Rgb(tint(9., r), tint(11., g), tint(13., b)));
+            result.push((
+                (x, y),
+                char::from_u32(0x2800 + dots).unwrap(),
+                Color::Rgb(tint(9., r), tint(11., g), tint(13., b)),
+            ));
         }
     }
+    result
 }
 
 fn terrain(x: f32, y: f32, screen: Rect) -> f32 {

@@ -1,8 +1,17 @@
 //! Basalt process construction and direct local launches.
 
 use crate::config::{BexeConfig, ConfigPreview};
+use crate::{
+    logs::{self, Logs},
+    platform,
+};
 use std::ffi::OsString;
-use std::process::{Command, ExitStatus};
+use std::{
+    io,
+    process::{Child, Command, ExitStatus, Stdio},
+    sync::{Arc, Mutex},
+    time::Instant,
+};
 
 /// Builds the Basalt command without reading the API key file. Forwarded
 /// arguments are appended unchanged.
@@ -22,14 +31,66 @@ pub fn command(config: &BexeConfig, preview: &ConfigPreview, forwarded: &[OsStri
     command
 }
 
-/// Runs Basalt in the current terminal and waits for it. Terminal restoration
-/// is the caller's responsibility when launching from the picker.
-pub fn launch(
-    config: &BexeConfig,
-    preview: &ConfigPreview,
-    forwarded: &[OsString],
-) -> std::io::Result<ExitStatus> {
-    command(config, preview, forwarded).status()
+pub(crate) struct Server {
+    child: Child,
+    readers: Vec<std::thread::JoinHandle<()>>,
+    stopping: Option<Instant>,
+}
+
+impl Server {
+    pub(crate) fn start(
+        config: &BexeConfig,
+        preview: &ConfigPreview,
+        logs: &Arc<Mutex<Logs>>,
+    ) -> io::Result<Self> {
+        let mut command = command(config, preview, &[]);
+        Self::spawn(&mut command, logs)
+    }
+
+    fn spawn(command: &mut Command, logs: &Arc<Mutex<Logs>>) -> io::Result<Self> {
+        platform::isolate(command);
+        let mut child = command
+            .env("PYTHONUNBUFFERED", "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let readers = vec![
+            logs::drain(child.stdout.take().unwrap(), logs.clone()),
+            logs::drain(child.stderr.take().unwrap(), logs.clone()),
+        ];
+        Ok(Self {
+            child,
+            readers,
+            stopping: None,
+        })
+    }
+    pub(crate) fn finished(&mut self) -> io::Result<Option<ExitStatus>> {
+        self.child.try_wait()
+    }
+    pub(crate) fn timed_out(&self) -> bool {
+        self.stopping
+            .is_some_and(|t| t.elapsed() > std::time::Duration::from_secs(10))
+    }
+    pub(crate) fn stop(&mut self) -> io::Result<()> {
+        if self.child.try_wait()?.is_none() {
+            platform::stop(&mut self.child, self.stopping.is_some())?;
+            self.stopping = Some(Instant::now());
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        if matches!(self.child.try_wait(), Ok(None)) {
+            let _ = platform::stop(&mut self.child, true);
+        }
+        let _ = self.child.wait();
+        for reader in self.readers.drain(..) {
+            let _ = reader.join();
+        }
+    }
 }
 
 #[cfg(test)]
@@ -104,5 +165,19 @@ mod tests {
                 OsString::from("literal value"),
             ]
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn captures_both_pipes_and_failure() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "echo output; echo diagnostic >&2; exit 7"]);
+        let logs = Arc::new(Mutex::new(Logs::default()));
+        let mut server = Server::spawn(&mut cmd, &logs).unwrap();
+        assert_eq!(server.child.wait().unwrap().code(), Some(7));
+        drop(server);
+        let logs = logs.lock().unwrap();
+        assert!(logs.lines.iter().any(|s| s == "output"));
+        assert!(logs.lines.iter().any(|s| s == "diagnostic"));
     }
 }

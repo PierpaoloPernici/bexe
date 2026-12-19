@@ -1,10 +1,10 @@
 use bexe::config::{BexeConfig, ConfigError, DiscoveredConfig, discover};
-use bexe::{launcher, tui};
+use bexe::tui;
 use clap::{Parser, Subcommand};
 use std::error::Error;
 use std::io::{self, IsTerminal};
 use std::path::PathBuf;
-use std::process::{ExitCode, ExitStatus};
+use std::process::ExitCode;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -51,11 +51,7 @@ fn run(cli: Cli) -> Result<ExitCode, Box<dyn Error>> {
 fn interactive(config_path: Option<PathBuf>) -> Result<ExitCode, Box<dyn Error>> {
     let (config, entries) = load(config_path)?;
     if io::stdin().is_terminal() && io::stdout().is_terminal() {
-        if let Some(preview) = tui::run(entries)? {
-            // tui::run has restored the terminal before returning a selection.
-            let status = launcher::launch(&config, &preview, &[])?;
-            return Ok(exit_code(status));
-        }
+        tui::run(&config, entries)?;
         return Ok(ExitCode::SUCCESS);
     }
     print_entries(&entries);
@@ -114,13 +110,6 @@ fn default_config_path() -> PathBuf {
     // fallback lets the root-level symlink work without another config file.
     let nested = PathBuf::from("brunner").join("bexe.toml");
     if nested.is_file() { nested } else { local }
-}
-
-fn exit_code(status: ExitStatus) -> ExitCode {
-    match status.code() {
-        Some(code) => ExitCode::from(code.clamp(0, 255) as u8),
-        None => ExitCode::FAILURE,
-    }
 }
 
 fn available(value: &Option<String>) -> &str {

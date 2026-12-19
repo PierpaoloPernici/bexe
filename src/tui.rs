@@ -1,5 +1,8 @@
 //! Ratatui rendering and the interactive picker event loop.
 mod contours;
+mod session;
+mod speeds;
+mod stats;
 
 use crate::app::{Picker, PickerAction};
 use crate::config::{ConfigPreview, DiscoveredConfig};
@@ -19,10 +22,11 @@ use std::io::{self, IsTerminal};
 
 /// Runs the picker only when both input and output are terminals. The caller
 /// can use the plain list for noninteractive invocations.
-pub fn run(entries: Vec<DiscoveredConfig>) -> io::Result<Option<ConfigPreview>> {
+pub fn run(config: &crate::config::BexeConfig, entries: Vec<DiscoveredConfig>) -> io::Result<()> {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
-        return Ok(None);
+        return Ok(());
     }
+    let shutdown = crate::platform::Shutdown::new()?;
     let _session = TerminalSession::new()?;
     let backend = CrosstermBackend::new(io::stdout());
     let mut terminal = Terminal::new(backend)?;
@@ -30,16 +34,23 @@ pub fn run(entries: Vec<DiscoveredConfig>) -> io::Result<Option<ConfigPreview>> 
     let mut picker = Picker::new(entries);
     loop {
         terminal.draw(|frame| render(frame, &picker))?;
+        while !event::poll(std::time::Duration::from_millis(250))? {
+            if shutdown.requested() {
+                return Ok(());
+            }
+        }
         if let Event::Key(key) = event::read()? {
             match picker.handle_key(key) {
                 PickerAction::Continue => {}
                 PickerAction::Cancel => {
                     terminal.show_cursor()?;
-                    return Ok(None);
+                    return Ok(());
                 }
                 PickerAction::Launch(preview) => {
-                    terminal.show_cursor()?;
-                    return Ok(Some(preview));
+                    session::run(&mut terminal, config, &preview, &shutdown)?;
+                    if shutdown.requested() {
+                        return Ok(());
+                    }
                 }
             }
         }
@@ -66,6 +77,34 @@ impl Drop for TerminalSession {
         let _ = disable_raw_mode();
         let _ = execute!(io::stdout(), LeaveAlternateScreen, Show);
     }
+}
+
+fn branded<'a>(mut line: Line<'a>, width: u16, accent: Style, muted: Style) -> Line<'a> {
+    let version = concat!("  v", env!("CARGO_PKG_VERSION"));
+    let quote = "Local models. Your rules.    ";
+    let available = usize::from(width).saturating_sub(line.width());
+    if available < 9 {
+        return line;
+    }
+    let version = if available >= version.len() + 9 {
+        version
+    } else {
+        ""
+    };
+    let quote = if available >= quote.len() + version.len() + 12 {
+        quote
+    } else {
+        ""
+    };
+    let gap = available - 6 - version.len() - quote.len();
+    line.spans.extend([
+        Span::raw(" ".repeat(gap)),
+        Span::styled(quote, muted.add_modifier(Modifier::ITALIC)),
+        Span::styled("⬢ ", accent.remove_modifier(Modifier::BOLD)),
+        Span::styled("BEXE", Style::default().add_modifier(Modifier::BOLD)),
+        Span::styled(version, muted),
+    ]);
+    line
 }
 
 fn render(frame: &mut Frame, picker: &Picker) {
@@ -139,26 +178,13 @@ fn render(frame: &mut Frame, picker: &Picker) {
     } else {
         format!("Basalt configurations ({})", visible.len())
     };
-    let version = if color {
-        Style::default().fg(Color::Rgb(126, 137, 147))
-    } else {
-        muted
-    };
     frame.render_widget(
-        Line::from(vec![
-            Span::styled(" ⬢ ", accent.remove_modifier(Modifier::BOLD)),
-            Span::styled("BEXE", bold),
-            Span::styled(
-                if width >= 40 {
-                    concat!("  v", env!("CARGO_PKG_VERSION"))
-                } else {
-                    ""
-                },
-                version,
-            ),
-            Span::styled("   │   ", rule),
-            Span::styled(title, muted),
-        ]),
+        branded(
+            Line::styled(format!(" {title}"), bold),
+            width,
+            accent,
+            muted,
+        ),
         top,
     );
     let detail_rows = !compact && wide && left.height >= 8;
