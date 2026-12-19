@@ -1,8 +1,10 @@
 pub mod app;
 pub mod config;
+pub mod editor;
 pub mod integration;
 pub mod launcher;
 mod logs;
 pub mod platform;
 mod telemetry;
 pub mod tui;
+pub mod validate;

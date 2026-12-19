@@ -61,6 +61,89 @@ pub fn stop(child: &mut Child, force: bool) -> io::Result<()> {
     child.kill()
 }
 
+/// Keeps a child process's whole tree under control on Windows.
+///
+/// `Child::kill` terminates only the direct process, so on Windows the child
+/// is placed in a Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`:
+/// closing the job (on drop, on kill/cancel, or when Bexe itself exits)
+/// terminates every descendant as well. On Unix the process group set by
+/// `isolate` already covers descendants via `killpg`, so this is a no-op.
+/// A failed assignment leaves the guard empty and the caller falls back to
+/// terminating the direct process only.
+pub struct ProcessTreeGuard {
+    #[cfg(windows)]
+    job: windows_sys::Win32::Foundation::HANDLE,
+}
+
+impl ProcessTreeGuard {
+    pub fn new_for(child: &Child) -> Self {
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle;
+            use windows_sys::Win32::Foundation::CloseHandle;
+            use windows_sys::Win32::System::JobObjects::{
+                AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+                JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+                SetInformationJobObject,
+            };
+            let empty = Self {
+                job: std::ptr::null_mut(),
+            };
+            let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null_mut()) };
+            if job.is_null() {
+                return empty;
+            }
+            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let configured = unsafe {
+                SetInformationJobObject(
+                    job,
+                    JobObjectExtendedLimitInformation,
+                    &info as *const _ as *const _,
+                    std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                )
+            };
+            if configured == 0
+                || unsafe { AssignProcessToJobObject(job, child.as_raw_handle()) } == 0
+            {
+                unsafe { CloseHandle(job) };
+                return empty;
+            }
+            Self { job }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = child;
+            Self {}
+        }
+    }
+}
+
+impl ProcessTreeGuard {
+    /// Terminates the whole process tree now, explicitly. This must be
+    /// called after the main process has been reaped and *before* joining
+    /// the stdout/stderr reader threads: a descendant that inherited the
+    /// pipes keeps them open, so the readers would wait for EOF forever and
+    /// the job would never be closed to kill that descendant. Idempotent;
+    /// `Drop` delegates to it as a safety net.
+    pub fn close(&mut self) {
+        #[cfg(windows)]
+        {
+            if !self.job.is_null() {
+                unsafe { windows_sys::Win32::Foundation::CloseHandle(self.job) };
+                self.job = std::ptr::null_mut();
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ProcessTreeGuard {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
 pub struct Shutdown {
     flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
     #[cfg(unix)]

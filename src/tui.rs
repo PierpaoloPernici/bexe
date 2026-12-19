@@ -7,6 +7,7 @@ mod stats;
 use crate::app::{Picker, PickerAction};
 use crate::config::{BexeConfig, ConfigPreview, DiscoveredConfig};
 use crate::integration::rex::RexReporter;
+use crate::validate::ValidationStatus;
 use crossterm::cursor::Show;
 use crossterm::event::{self, Event};
 use crossterm::execute;
@@ -56,17 +57,24 @@ pub fn run(
         return Ok(());
     }
     let shutdown = crate::platform::Shutdown::new()?;
-    let _session = TerminalSession::new()?;
+    let mut session = TerminalSession::new()?;
     let backend = CrosstermBackend::new(io::stdout());
     let mut terminal = Terminal::new(backend)?;
     terminal.clear()?;
     let mut picker = Picker::new(entries);
+    let (validation_tx, validation_rx) = std::sync::mpsc::channel();
+    let mut jobs = ValidationJobs::new();
     loop {
+        jobs.prune();
+        while let Ok((path, revision, status)) = validation_rx.try_recv() {
+            picker.complete_validation(path, revision, status);
+        }
         terminal.draw(|frame| render(frame, &picker))?;
-        while !event::poll(std::time::Duration::from_millis(250))? {
+        if !event::poll(std::time::Duration::from_millis(250))? {
             if shutdown.requested() {
                 return Ok(());
             }
+            continue;
         }
         if let Event::Key(key) = event::read()? {
             match picker.handle_key(key) {
@@ -81,8 +89,132 @@ pub fn run(
                         return Ok(());
                     }
                 }
+                PickerAction::Edit(path) => {
+                    edit_and_validate(
+                        &mut terminal,
+                        &mut session,
+                        &mut picker,
+                        config,
+                        path,
+                        &mut jobs,
+                        &validation_tx,
+                    );
+                }
             }
         }
+    }
+}
+
+/// Suspends the TUI, runs the system editor for `path`, restores the TUI and
+/// then re-discovers the configurations and starts a background validation
+/// of the edited file. The editor closing without saving still validates;
+/// only a spawn or suspension failure skips validation.
+/// Tracks background validation threads so exiting the picker (for example
+/// with `q` mid-validation) cancels and joins them instead of leaving the
+/// validator process behind. Dropping the tracker kills every still-running
+/// validator child, on every exit path of `run`.
+struct ValidationJobs {
+    jobs: Vec<(
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+        std::thread::JoinHandle<()>,
+    )>,
+}
+
+impl ValidationJobs {
+    fn new() -> Self {
+        Self { jobs: Vec::new() }
+    }
+
+    fn spawn(
+        &mut self,
+        config: &BexeConfig,
+        path: std::path::PathBuf,
+        revision: crate::validate::FileRevision,
+        validation_tx: &std::sync::mpsc::Sender<(
+            std::path::PathBuf,
+            crate::validate::FileRevision,
+            ValidationStatus,
+        )>,
+    ) {
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cancel_thread = cancel.clone();
+        let config = config.clone();
+        let tx = validation_tx.clone();
+        let handle = std::thread::spawn(move || {
+            let status = crate::validate::run_validation_with_cancel(
+                &config,
+                &path,
+                crate::validate::VALIDATION_TIMEOUT,
+                &cancel_thread,
+            );
+            let _ = tx.send((path, revision, status));
+        });
+        self.jobs.push((cancel, handle));
+    }
+
+    fn prune(&mut self) {
+        self.jobs.retain(|(_, handle)| !handle.is_finished());
+    }
+}
+
+impl Drop for ValidationJobs {
+    fn drop(&mut self) {
+        for (cancel, _) in &self.jobs {
+            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        for (_, handle) in self.jobs.drain(..) {
+            let _ = handle.join();
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn edit_and_validate(
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    session: &mut TerminalSession,
+    picker: &mut Picker,
+    config: &BexeConfig,
+    path: std::path::PathBuf,
+    jobs: &mut ValidationJobs,
+    validation_tx: &std::sync::mpsc::Sender<(
+        std::path::PathBuf,
+        crate::validate::FileRevision,
+        ValidationStatus,
+    )>,
+) {
+    let edited = match session.suspend() {
+        Ok(()) => crate::editor::edit_file(&path),
+        Err(error) => Err(error),
+    };
+    let resumed = session.resume();
+    let _ = terminal.clear();
+    let status = match edited {
+        Ok(status) => status,
+        Err(error) => {
+            picker.set_message(format!("editor failed: {error}"));
+            return;
+        }
+    };
+    if let Err(error) = resumed {
+        picker.set_message(format!("could not restore the terminal: {error}"));
+        return;
+    }
+    match crate::config::discover(config) {
+        Ok(entries) => picker.replace_entries(entries),
+        Err(error) => picker.set_message(format!("could not refresh configurations: {error}")),
+    }
+    if !status.success() {
+        picker.set_message(format!("editor exited with {status}"));
+    }
+    match crate::validate::FileRevision::of(&path) {
+        Some(revision) => {
+            // Reuse a definitive verdict for unchanged content; only spawn
+            // a background validation when one is actually needed.
+            if picker.begin_validation(path.clone(), revision.clone()) {
+                jobs.spawn(config, path, revision, validation_tx);
+            }
+        }
+        None => picker.mark_validation_unavailable(path),
     }
 }
 
@@ -98,6 +230,19 @@ impl TerminalSession {
             return Err(error);
         }
         Ok(session)
+    }
+
+    /// Leaves the alternate screen and restores normal terminal mode so an
+    /// external editor owns the screen.
+    fn suspend(&mut self) -> io::Result<()> {
+        disable_raw_mode()?;
+        execute!(io::stdout(), LeaveAlternateScreen, Show)
+    }
+
+    /// Re-enters raw mode and the alternate screen after an external editor.
+    fn resume(&mut self) -> io::Result<()> {
+        enable_raw_mode()?;
+        execute!(io::stdout(), EnterAlternateScreen, Show)
     }
 }
 
@@ -177,6 +322,8 @@ fn render(frame: &mut Frame, picker: &Picker) {
             bold,
         )
     };
+    let valid_style = if color { bold.fg(Color::Green) } else { bold };
+    let warn_style = if color { bold.fg(Color::Yellow) } else { bold };
     let mut rule = muted;
     let mut launch = bold.add_modifier(Modifier::REVERSED);
     if color {
@@ -295,34 +442,97 @@ fn render(frame: &mut Frame, picker: &Picker) {
             lines.push(Line::styled("CONFIGURATION", muted));
             lines.push(Line::styled(c.path.display().to_string(), Style::default()));
         }
-        Some(DiscoveredConfig::Invalid { error: reason, .. }) => {
+        Some(DiscoveredConfig::Invalid {
+            path,
+            error: reason,
+            ..
+        }) => {
             lines.push(Line::styled("Invalid configuration", error));
             lines.push(Line::raw(reason.as_str()));
+            if !compact {
+                lines.push(Line::default());
+            }
+            lines.push(Line::styled("CONFIGURATION", muted));
+            lines.push(Line::styled(path.display().to_string(), Style::default()));
         }
         None => lines.push(Line::raw("No matching configurations")),
+    }
+    if picker.selected_entry().is_some() {
+        lines.push(Line::default());
+        lines.extend(validation_lines(
+            picker,
+            valid_style,
+            warn_style,
+            muted,
+            error,
+        ));
     }
     let block = Block::default()
         .borders(if wide { Borders::NONE } else { Borders::TOP })
         .border_style(rule)
         .padding(ratatui::widgets::Padding::left(if wide { 3 } else { 1 }));
+    // Scroll the preview (PgUp/PgDn) so every validation error stays
+    // reachable when the pane is shorter than the preview. Count wrapped
+    // visual lines, not just logical ones: a long error detail wraps and
+    // would otherwise be clipped without any overflow hint.
+    let inner_width = right.width.saturating_sub(if wide { 3 } else { 1 }).max(1);
+    let visual_height: usize = lines
+        .iter()
+        .map(|line| {
+            let width = line.width();
+            if width == 0 {
+                1
+            } else {
+                width.div_ceil(inner_width as usize)
+            }
+        })
+        .sum();
+    // A non-wide pane also spends one row on its top border.
+    let usable = right.height.saturating_sub(if wide { 0 } else { 1 });
+    let preview_height = if visual_height > usable as usize {
+        usable.saturating_sub(1)
+    } else {
+        usable
+    };
+    let max_scroll = visual_height.saturating_sub(preview_height as usize);
+    let offset = picker.preview_scroll().min(max_scroll);
+    let overflow = max_scroll > 0;
+    let [preview_area, hint_area] = if overflow {
+        Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(right)
+    } else {
+        [right, ratatui::layout::Rect::new(right.x, right.y, 0, 0)]
+    };
     frame.render_widget(
         Paragraph::new(lines)
             .block(block)
-            .wrap(Wrap { trim: false }),
-        right,
+            .wrap(Wrap { trim: false })
+            .scroll((offset as u16, 0)),
+        preview_area,
     );
+    if overflow {
+        let hint = if offset == 0 {
+            "  PgDn  more below"
+        } else if offset >= max_scroll {
+            "  PgUp  more above"
+        } else {
+            "  PgUp / PgDn  more above and below"
+        };
+        frame.render_widget(Line::styled(hint, muted), hint_area);
+    }
     let footer = if let Some(msg) = picker.message() {
         Line::styled(msg, error)
     } else if picker.searching() {
         Line::from(" Enter  Apply    Esc  Close search")
     } else if width < 54 {
-        Line::from(" ↑↓ Move  / Find  Enter Run  q Quit")
+        Line::from(" ↑↓ Move  e Edit  Enter Run  q Quit")
     } else {
         Line::from(vec![
             Span::styled(" Enter  Launch ", launch),
             Span::raw("    "),
             Span::styled("↑↓ ", accent),
             Span::raw("Navigate    "),
+            Span::styled("e ", accent),
+            Span::raw("Edit    "),
             Span::styled("/ ", accent),
             Span::raw("Search    "),
             Span::styled("q ", accent),
@@ -338,6 +548,55 @@ fn render(frame: &mut Frame, picker: &Picker) {
             bottom.height.min(1),
         ),
     );
+}
+
+/// The validation verdict for the selected configuration, shown under its
+/// path. No line is drawn when the file has not been validated (no automatic
+/// validation on picker open). Error details keep Basalt's `path` column
+/// aligned; the preview scrolls so every error can be read.
+fn validation_lines(
+    picker: &Picker,
+    valid: Style,
+    warn: Style,
+    pending: Style,
+    error: Style,
+) -> Vec<Line<'static>> {
+    let Some(status) = picker.selected_validation() else {
+        return Vec::new();
+    };
+    match status {
+        ValidationStatus::Pending => vec![Line::styled("◌ Validating…", pending)],
+        ValidationStatus::Valid => vec![Line::styled("✓ Configuration valid", valid)],
+        ValidationStatus::Unavailable => {
+            vec![Line::styled("⚠ Validation unavailable", warn)]
+        }
+        ValidationStatus::Invalid(errors) => {
+            let mut lines = vec![Line::styled(
+                format!(
+                    "✗ {} validation error{}",
+                    errors.len(),
+                    if errors.len() == 1 { "" } else { "s" }
+                ),
+                error,
+            )];
+            let width = errors
+                .iter()
+                .filter_map(|entry| entry.path.as_deref())
+                .map(|path| path.chars().count())
+                .max()
+                .unwrap_or(0);
+            for entry in errors {
+                lines.push(match &entry.path {
+                    Some(path) => Line::styled(
+                        format!("  {path:<width$} {}", entry.message),
+                        Style::default(),
+                    ),
+                    None => Line::styled(format!("  {}", entry.message), Style::default()),
+                });
+            }
+            lines
+        }
+    }
 }
 
 fn model_name(model: &crate::config::ModelPreview) -> String {
@@ -397,6 +656,120 @@ mod tests {
         assert!(text.contains("Basalt configurations (1)"));
         assert!(text.contains("Test model"));
         assert!(text.contains("model.basalt"));
+    }
+
+    fn buffer_text(picker: &Picker, width: u16, height: u16) -> String {
+        let backend = TestBackend::new(width, height);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|frame| render(frame, picker)).unwrap();
+        terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect()
+    }
+
+    #[test]
+    fn validation_verdicts_render_under_the_path() {
+        use crate::validate::{FileRevision, ValidationError, ValidationStatus};
+        let path = PathBuf::from("basalt_config.test.json");
+        let revision = FileRevision {
+            modified: None,
+            len: 1,
+            content_hash: 1,
+        };
+        let mut picker = Picker::new(vec![valid_entry()]);
+        // No validation on open.
+        assert!(!buffer_text(&picker, 100, 30).contains("Validation"));
+
+        picker.begin_validation(path.clone(), revision.clone());
+        assert!(buffer_text(&picker, 100, 30).contains("Validating"));
+
+        picker.complete_validation(
+            path.clone(),
+            revision.clone(),
+            ValidationStatus::Invalid(vec![
+                ValidationError {
+                    path: Some("server.bogus".to_owned()),
+                    message: "not a server option".to_owned(),
+                },
+                ValidationError {
+                    path: Some("engine".to_owned()),
+                    message: "--nonesuch is not an engine flag".to_owned(),
+                },
+            ]),
+        );
+        let text = buffer_text(&picker, 100, 30);
+        assert!(text.contains("2 validation errors"), "{text}");
+        // The pane is shorter than the preview: PgDn scrolls to the details.
+        picker.handle_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::PageDown,
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        let text = buffer_text(&picker, 100, 30);
+        assert!(text.contains("server.bogus"), "{text}");
+        assert!(text.contains("--nonesuch is not an engine flag"), "{text}");
+        // A narrower pane wraps the first detail: the second error is still
+        // reachable by scrolling.
+        picker.handle_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Home,
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        let narrow = buffer_text(&picker, 60, 24);
+        assert!(narrow.contains("PgDn"), "{narrow}");
+        picker.handle_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::PageDown,
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        let narrow = buffer_text(&picker, 60, 24);
+        assert!(narrow.contains("--nonesuch"), "{narrow}");
+
+        picker.begin_validation(
+            path.clone(),
+            FileRevision {
+                modified: None,
+                len: 2,
+                content_hash: 2,
+            },
+        );
+        picker.complete_validation(
+            path.clone(),
+            FileRevision {
+                modified: None,
+                len: 2,
+                content_hash: 2,
+            },
+            ValidationStatus::Valid,
+        );
+        assert!(buffer_text(&picker, 100, 30).contains("Configuration valid"));
+
+        picker.begin_validation(
+            path.clone(),
+            FileRevision {
+                modified: None,
+                len: 3,
+                content_hash: 3,
+            },
+        );
+        picker.complete_validation(
+            path,
+            FileRevision {
+                modified: None,
+                len: 3,
+                content_hash: 3,
+            },
+            ValidationStatus::Unavailable,
+        );
+        assert!(buffer_text(&picker, 100, 30).contains("Validation unavailable"));
+    }
+
+    #[test]
+    fn narrow_terminal_shows_edit_in_footer() {
+        let picker = Picker::new(vec![valid_entry()]);
+        let text = buffer_text(&picker, 40, 12);
+        assert!(text.contains("e Edit"), "{text}");
     }
 
     #[test]

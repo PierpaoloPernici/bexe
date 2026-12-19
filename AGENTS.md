@@ -49,6 +49,8 @@ dependencies. Introduce modules as their responsibilities become necessary.
 | --- | --- |
 | `cli` | Parse commands and preserve forwarded arguments |
 | `config` | Discover, read and summarize Basalt configurations |
+| `editor` | Resolve the system editor and open a configuration file |
+| `validate` | Run `basalt config check --json` and interpret its verdict |
 | `launcher` | Spawn, supervise, stop and reap the server |
 | `integration::rex` | Emit titles and status reports in the current terminal |
 | `telemetry` | Read Basalt HTTP responses into typed snapshots |
@@ -88,7 +90,23 @@ without breaking discovery. Leave full engine validation to Basalt.
 
 Show a searchable list with a preview of declared model, context, quantization,
 devices, host, port and path when available. Use arrows to navigate, / to
-search, Enter to launch and q to cancel. Cancellation must leave no child or tab behind.
+search, Enter to launch, e to edit and q to cancel. Cancellation must leave no child or tab behind.
+
+### Editing and validation
+
+`e` suspends the TUI, opens the selected configuration (valid or invalid) in
+the editor from `VISUAL`, then `EDITOR`, then `nano`/`vim`/`vi` (Unix) or
+Notepad (Windows), and restores the terminal on exit. On close — even without
+saving — the picker re-discovers configurations, preserving selection and
+filter, and validates the edited file in the background with
+`bin/basalt config check <config> --json` using the configured executable
+and Python. The verdict (pending / valid / invalid with Basalt's details /
+unavailable) is shown in the preview under the configuration path; pending
+and invalid block launch, unavailable allows it when the local parse
+succeeds. Validation state is keyed by path and file revision so stale
+results are discarded, and no configuration is validated on picker open.
+`PickerAction::Edit(PathBuf)` carries the edit request; `e` is a literal
+character while searching. Respect `NO_COLOR` for verdict colors.
 
 ### Process and Rex
 
@@ -144,5 +162,10 @@ Support arrow scrolling, End to resume following and Ctrl+C to stop.
 - Use mock HTTP responses for startup, ready, idle, generation, missing fields,
   multiple GPUs, authorization errors and outages. Verify that absent metrics
   never trigger local hardware probes. Test narrow terminals and plain output.
+- Test editing (save, cancel, terminal restoration), validation verdicts
+  (valid, multiple errors, timeout, missing validator), stale-result
+  discarding, launch blocking, and correction of an invalid configuration
+  followed by launch. Verify against the real Basalt validator with
+  temporary configurations, without modifying shipped configurations.
 - Verify the complete workflow with real Basalt and Rex where available.
   Report which checks ran and distinguish simulated results from live checks.

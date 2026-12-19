@@ -140,6 +140,7 @@ where
         }
     };
 
+    let mut tree_guard = platform::ProcessTreeGuard::new_for(&child);
     let ready = Arc::new(AtomicBool::new(false));
     let out_reader = forward_stream(child.stdout.take().unwrap(), stdout_out, ready.clone());
     let err_reader = forward_stream(child.stderr.take().unwrap(), stderr_out, ready.clone());
@@ -160,6 +161,10 @@ where
         thread::sleep(Duration::from_millis(50));
     };
 
+    // The loop only breaks after try_wait reaped the child: close the
+    // process tree before joining the readers, which a descendant holding
+    // a pipe open would otherwise block indefinitely.
+    tree_guard.close();
     let _ = out_reader.join();
     let _ = err_reader.join();
     if ready.load(Ordering::Relaxed) {
@@ -206,6 +211,9 @@ pub(crate) struct Server {
     child: Child,
     readers: Vec<std::thread::JoinHandle<()>>,
     stopping: Option<Instant>,
+    // Closed explicitly in `Drop`, after the child is reaped and before
+    // the reader threads are joined (see `ProcessTreeGuard::close`).
+    tree_guard: platform::ProcessTreeGuard,
 }
 
 impl Server {
@@ -227,6 +235,7 @@ impl Server {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()?;
+        let tree_guard = platform::ProcessTreeGuard::new_for(&child);
         let readers = vec![
             logs::drain(child.stdout.take().unwrap(), logs.clone()),
             logs::drain(child.stderr.take().unwrap(), logs.clone()),
@@ -235,6 +244,7 @@ impl Server {
             child,
             readers,
             stopping: None,
+            tree_guard,
         })
     }
     pub(crate) fn finished(&mut self) -> io::Result<Option<ExitStatus>> {
@@ -259,6 +269,9 @@ impl Drop for Server {
             let _ = platform::stop(&mut self.child, true);
         }
         let _ = self.child.wait();
+        // Terminate descendants before joining the readers: one holding a
+        // pipe open would otherwise block the join and the job close.
+        self.tree_guard.close();
         for reader in self.readers.drain(..) {
             let _ = reader.join();
         }

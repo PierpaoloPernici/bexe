@@ -1,13 +1,25 @@
 //! Application state for the interactive configuration picker.
 
 use crate::config::{ConfigPreview, DiscoveredConfig};
+use crate::validate::{FileRevision, ValidationStatus};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PickerAction {
     Continue,
     Cancel,
     Launch(ConfigPreview),
+    Edit(PathBuf),
+}
+
+/// The validation verdict recorded for one file revision. Results are keyed
+/// by path and revision so a stale background result can be discarded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidationRecord {
+    pub revision: FileRevision,
+    pub status: ValidationStatus,
 }
 
 /// Picker state is independent of the terminal so navigation and search can be
@@ -19,6 +31,8 @@ pub struct Picker {
     query: String,
     searching: bool,
     message: Option<String>,
+    validations: HashMap<PathBuf, ValidationRecord>,
+    preview_scroll: usize,
 }
 
 impl Picker {
@@ -29,6 +43,8 @@ impl Picker {
             query: String::new(),
             searching: false,
             message: None,
+            validations: HashMap::new(),
+            preview_scroll: 0,
         }
     }
 
@@ -67,6 +83,122 @@ impl Picker {
         self.message.as_deref()
     }
 
+    pub fn set_message(&mut self, message: impl Into<String>) {
+        self.message = Some(message.into());
+    }
+
+    /// Starts tracking a validation for `path` at `revision`, returning
+    /// whether a new background validation is needed. A definitive verdict
+    /// (`Valid` or `Invalid`) for the same content is reused instead of
+    /// re-validating an unchanged file, and a validation already in flight
+    /// for the same revision is not duplicated. `Unavailable` is retried:
+    /// it records no verdict, so the validator may work now. Starting a
+    /// validation for a new revision replaces any earlier verdict, which is
+    /// what makes results for superseded revisions stale.
+    pub fn begin_validation(&mut self, path: PathBuf, revision: FileRevision) -> bool {
+        if let Some(record) = self.validations.get(&path)
+            && record.revision == revision
+            && matches!(
+                record.status,
+                ValidationStatus::Pending | ValidationStatus::Valid | ValidationStatus::Invalid(_)
+            )
+        {
+            return false;
+        }
+        self.validations.insert(
+            path,
+            ValidationRecord {
+                revision,
+                status: ValidationStatus::Pending,
+            },
+        );
+        true
+    }
+
+    /// Applies a background result only when it is still the pending verdict
+    /// for the same path and revision. Returns whether it was applied.
+    pub fn complete_validation(
+        &mut self,
+        path: PathBuf,
+        revision: FileRevision,
+        status: ValidationStatus,
+    ) -> bool {
+        let Some(record) = self.validations.get_mut(&path) else {
+            return false;
+        };
+        if record.revision != revision || record.status != ValidationStatus::Pending {
+            return false;
+        }
+        record.status = status;
+        true
+    }
+
+    /// Records that validation cannot produce a verdict for `path` (missing
+    /// file, spawn failure, ...). Launch stays allowed when the local parse
+    /// succeeds, matching the unavailable verdict.
+    pub fn mark_validation_unavailable(&mut self, path: PathBuf) {
+        self.validations.insert(
+            path,
+            ValidationRecord {
+                revision: FileRevision {
+                    modified: None,
+                    len: 0,
+                    content_hash: 0,
+                },
+                status: ValidationStatus::Unavailable,
+            },
+        );
+    }
+
+    pub fn validation(&self, path: &Path) -> Option<&ValidationStatus> {
+        self.validations.get(path).map(|record| &record.status)
+    }
+
+    pub fn selected_validation(&self) -> Option<&ValidationStatus> {
+        self.selected_entry()
+            .and_then(|entry| self.validation(entry.path()))
+    }
+
+    pub fn preview_scroll(&self) -> usize {
+        self.preview_scroll
+    }
+
+    /// Replaces the discovered entries after an edit, preserving the query
+    /// and the selection by path when the selected file still exists. When
+    /// the selected file disappeared, the selection falls back to the first
+    /// visible entry and a message says it was deleted.
+    pub fn replace_entries(&mut self, entries: Vec<DiscoveredConfig>) {
+        let selected_path = self
+            .selected_entry()
+            .map(|entry| entry.path().to_path_buf());
+        self.entries = entries;
+        self.searching = false;
+        self.preview_scroll = 0;
+        self.validations
+            .retain(|path, _| self.entries.iter().any(|entry| entry.path() == path));
+        let mut deleted = false;
+        if let Some(path) = selected_path {
+            match self
+                .visible_indices()
+                .into_iter()
+                .position(|index| self.entries[index].path() == path)
+            {
+                Some(position) => self.selected = position,
+                None => {
+                    self.selected = 0;
+                    deleted = !self.entries.iter().any(|entry| entry.path() == path);
+                }
+            }
+        } else {
+            self.selected = 0;
+        }
+        self.message = if deleted {
+            Some("configuration was deleted".to_owned())
+        } else {
+            None
+        };
+    }
+
     pub fn handle_key(&mut self, key: KeyEvent) -> PickerAction {
         if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
             return PickerAction::Continue;
@@ -85,6 +217,25 @@ impl Picker {
             KeyCode::Char('/') => {
                 self.searching = true;
                 self.message = None;
+                PickerAction::Continue
+            }
+            KeyCode::Char('e')
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                self.edit_selection()
+            }
+            KeyCode::PageDown => {
+                self.preview_scroll = self.preview_scroll.saturating_add(5);
+                PickerAction::Continue
+            }
+            KeyCode::PageUp => {
+                self.preview_scroll = self.preview_scroll.saturating_sub(5);
+                PickerAction::Continue
+            }
+            KeyCode::Home => {
+                self.preview_scroll = 0;
                 PickerAction::Continue
             }
             KeyCode::Up => {
@@ -125,9 +276,33 @@ impl Picker {
         PickerAction::Continue
     }
 
+    fn edit_selection(&mut self) -> PickerAction {
+        match self.selected_entry() {
+            Some(entry) => PickerAction::Edit(entry.path().to_path_buf()),
+            None => {
+                self.message = Some("no configuration selected".to_owned());
+                PickerAction::Continue
+            }
+        }
+    }
+
     fn launch_selection(&mut self) -> PickerAction {
         match self.selected_entry() {
-            Some(DiscoveredConfig::Valid(preview)) => PickerAction::Launch(preview.clone()),
+            Some(DiscoveredConfig::Valid(preview)) => {
+                if let Some(status) = self.selected_validation()
+                    && status.blocks_launch()
+                {
+                    self.message = Some(match status {
+                        ValidationStatus::Pending => "validating configuration…".to_owned(),
+                        ValidationStatus::Invalid(_) => {
+                            "configuration has validation errors".to_owned()
+                        }
+                        _ => unreachable!("only pending and invalid block launch"),
+                    });
+                    return PickerAction::Continue;
+                }
+                PickerAction::Launch(preview.clone())
+            }
             Some(DiscoveredConfig::Invalid { .. }) => {
                 self.message = Some("the selected configuration is invalid".to_owned());
                 PickerAction::Continue
@@ -150,11 +325,13 @@ impl Picker {
         } else {
             (self.selected + 1).min(length - 1)
         };
+        self.preview_scroll = 0;
         self.message = None;
     }
 
     fn reset_selection(&mut self) {
         self.selected = 0;
+        self.preview_scroll = 0;
         self.message = None;
     }
 
@@ -235,6 +412,194 @@ mod tests {
         );
         let control_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
         assert_eq!(picker.handle_key(control_c), PickerAction::Cancel);
+    }
+
+    fn revision(len: u64) -> FileRevision {
+        FileRevision {
+            modified: None,
+            len,
+            content_hash: len,
+        }
+    }
+
+    #[test]
+    fn e_edits_valid_and_invalid_selections() {
+        let mut picker = Picker::new(vec![
+            valid("basalt_config.alpha.json", "alpha.basalt"),
+            DiscoveredConfig::Invalid {
+                path: PathBuf::from("bad.json"),
+                error: "bad JSON".to_owned(),
+            },
+        ]);
+        assert_eq!(
+            picker.handle_key(key(KeyCode::Char('e'))),
+            PickerAction::Edit(PathBuf::from("basalt_config.alpha.json"))
+        );
+        picker.handle_key(key(KeyCode::Down));
+        assert_eq!(
+            picker.handle_key(key(KeyCode::Char('e'))),
+            PickerAction::Edit(PathBuf::from("bad.json"))
+        );
+        let control_e = KeyEvent::new(KeyCode::Char('e'), KeyModifiers::CONTROL);
+        assert_eq!(picker.handle_key(control_e), PickerAction::Continue);
+    }
+
+    #[test]
+    fn e_is_literal_during_search() {
+        let mut picker = Picker::new(vec![valid("basalt_config.eel.json", "eel.basalt")]);
+        picker.handle_key(key(KeyCode::Char('/')));
+        assert_eq!(
+            picker.handle_key(key(KeyCode::Char('e'))),
+            PickerAction::Continue
+        );
+        assert!(picker.searching());
+        assert_eq!(picker.query(), "e");
+    }
+
+    #[test]
+    fn pending_and_invalid_validation_block_launch_but_valid_and_unavailable_allow_it() {
+        let path = PathBuf::from("basalt_config.alpha.json");
+        let mut picker = Picker::new(vec![valid("basalt_config.alpha.json", "alpha.basalt")]);
+        picker.begin_validation(path.clone(), revision(1));
+        assert_eq!(
+            picker.handle_key(key(KeyCode::Enter)),
+            PickerAction::Continue
+        );
+        assert!(picker.complete_validation(
+            path.clone(),
+            revision(1),
+            ValidationStatus::Invalid(vec![])
+        ));
+        assert_eq!(
+            picker.handle_key(key(KeyCode::Enter)),
+            PickerAction::Continue
+        );
+        // A second verdict for a completed revision is stale.
+        assert!(!picker.complete_validation(path.clone(), revision(1), ValidationStatus::Valid));
+        picker.begin_validation(path.clone(), revision(2));
+        assert!(picker.complete_validation(
+            path.clone(),
+            revision(2),
+            ValidationStatus::Unavailable
+        ));
+        assert!(matches!(
+            picker.handle_key(key(KeyCode::Enter)),
+            PickerAction::Launch(_)
+        ));
+    }
+
+    #[test]
+    fn begin_validation_reuses_definitive_verdicts_for_unchanged_content() {
+        let path = PathBuf::from("a.json");
+        let mut picker = Picker::new(vec![valid("a.json", "a.basalt")]);
+        assert!(picker.begin_validation(path.clone(), revision(1)));
+        // Already in flight for this revision: do not duplicate.
+        assert!(!picker.begin_validation(path.clone(), revision(1)));
+        assert!(picker.complete_validation(path.clone(), revision(1), ValidationStatus::Valid));
+        // Unchanged content reuses the definitive verdict.
+        assert!(!picker.begin_validation(path.clone(), revision(1)));
+        assert_eq!(picker.selected_validation(), Some(&ValidationStatus::Valid));
+        // Changed content (different hash) revalidates.
+        assert!(picker.begin_validation(path.clone(), revision(2)));
+        assert_eq!(
+            picker.selected_validation(),
+            Some(&ValidationStatus::Pending)
+        );
+        assert!(picker.complete_validation(
+            path.clone(),
+            revision(2),
+            ValidationStatus::Invalid(vec![])
+        ));
+        assert!(!picker.begin_validation(path.clone(), revision(2)));
+    }
+
+    #[test]
+    fn begin_validation_retries_unavailable_verdicts() {
+        let path = PathBuf::from("a.json");
+        let mut picker = Picker::new(vec![valid("a.json", "a.basalt")]);
+        picker.begin_validation(path.clone(), revision(1));
+        assert!(picker.complete_validation(
+            path.clone(),
+            revision(1),
+            ValidationStatus::Unavailable
+        ));
+        // Unavailable is not a verdict: the next edit retries.
+        assert!(picker.begin_validation(path.clone(), revision(1)));
+        assert_eq!(
+            picker.selected_validation(),
+            Some(&ValidationStatus::Pending)
+        );
+    }
+
+    #[test]
+    fn stale_validation_results_are_discarded() {
+        let path = PathBuf::from("a.json");
+        let mut picker = Picker::new(vec![valid("a.json", "a.basalt")]);
+        picker.begin_validation(path.clone(), revision(1));
+        picker.begin_validation(path.clone(), revision(2));
+        assert!(!picker.complete_validation(path.clone(), revision(1), ValidationStatus::Valid));
+        assert_eq!(
+            picker.selected_validation(),
+            Some(&ValidationStatus::Pending)
+        );
+        assert!(picker.complete_validation(path.clone(), revision(2), ValidationStatus::Valid));
+        assert_eq!(picker.selected_validation(), Some(&ValidationStatus::Valid));
+    }
+
+    #[test]
+    fn replace_entries_preserves_selection_and_filter() {
+        let mut picker = Picker::new(vec![
+            valid("basalt_config.alpha.json", "alpha.basalt"),
+            valid("basalt_config.beta.json", "beta.basalt"),
+        ]);
+        picker.handle_key(key(KeyCode::Char('/')));
+        for character in "beta".chars() {
+            picker.handle_key(key(KeyCode::Char(character)));
+        }
+        picker.handle_key(key(KeyCode::Enter)); // apply filter
+        assert_eq!(
+            picker.selected_entry().unwrap().path().to_str(),
+            Some("basalt_config.beta.json")
+        );
+        picker.replace_entries(vec![
+            valid("basalt_config.alpha.json", "alpha.basalt"),
+            valid("basalt_config.beta.json", "beta.basalt"),
+        ]);
+        assert_eq!(picker.query(), "beta");
+        assert_eq!(
+            picker.selected_entry().unwrap().path().to_str(),
+            Some("basalt_config.beta.json")
+        );
+        // Deleting the selected file (with the filter cleared) falls back
+        // to the first visible entry.
+        picker.handle_key(key(KeyCode::Char('/')));
+        for _ in 0..4 {
+            picker.handle_key(key(KeyCode::Backspace));
+        }
+        picker.handle_key(key(KeyCode::Enter));
+        picker.handle_key(key(KeyCode::Down));
+        assert_eq!(
+            picker.selected_entry().unwrap().path().to_str(),
+            Some("basalt_config.beta.json")
+        );
+        picker.replace_entries(vec![valid("basalt_config.alpha.json", "alpha.basalt")]);
+        assert_eq!(
+            picker.selected_entry().unwrap().path().to_str(),
+            Some("basalt_config.alpha.json")
+        );
+        assert!(picker.message().is_some_and(|m| m.contains("deleted")));
+    }
+
+    #[test]
+    fn page_keys_scroll_the_preview() {
+        let mut picker = Picker::new(vec![valid("a.json", "a.basalt")]);
+        picker.handle_key(key(KeyCode::PageDown));
+        assert_eq!(picker.preview_scroll(), 5);
+        picker.handle_key(key(KeyCode::PageUp));
+        assert_eq!(picker.preview_scroll(), 0);
+        picker.handle_key(key(KeyCode::PageDown));
+        picker.handle_key(key(KeyCode::Home));
+        assert_eq!(picker.preview_scroll(), 0);
     }
 
     #[test]

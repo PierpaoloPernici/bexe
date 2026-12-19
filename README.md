@@ -85,9 +85,21 @@ Bexe reads hardware data only from Basalt. Missing readings stay unavailable.
 | Key | Action |
 | --- | --- |
 | `↑` / `↓` | Move selection |
-| `/` | Enter search mode (`Enter` applies filter, `Esc` closes search) |
+| `e` | Edit selected configuration in the system editor, then validate it |
+| `PgUp` / `PgDn` | Scroll the preview (all validation errors stay reachable) |
+| `/` | Enter search mode (`Enter` applies filter, `Esc` closes search; `e` is a literal character here) |
 | `Enter` | Launch selected configuration |
 | `q` / `Esc` / `Ctrl+C` | Cancel and exit |
+
+### Editing and validation
+
+Pressing `e` suspends the picker and opens the selected configuration — valid or invalid — in the system editor, chosen from `VISUAL`, then `EDITOR`, then `nano` / `vim` / `vi` on Linux and macOS or Notepad on Windows. Editors with arguments (for example `EDITOR="code --wait"`) are supported, and paths with spaces are passed as a single argument. When the editor closes, even without saving, Bexe re-reads the configurations (keeping the selection and filter) and runs Basalt's own validator in the background:
+
+```sh
+bin/basalt config check <config> --json
+```
+
+using the configured `basalt_exe` and `python`. The verdict appears in the preview, under the configuration path: `◌ Validating…` while it runs, `✓ Configuration valid` (green) on success, `✗ N validation errors` (red) with Basalt's per-setting details on failure, or `⚠ Validation unavailable` (yellow) when the validator cannot run (for example an older Basalt without `config check`, a missing interpreter, or a timeout). A pending or invalid verdict blocks `Enter`; an unavailable verdict still allows launching when the local parse succeeds. Validation is never run for every configuration on picker open. Bexe never rewrites configuration files itself.
 
 **Dashboard**
 
