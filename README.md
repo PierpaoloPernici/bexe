@@ -4,6 +4,8 @@
 
 <p align="center">Pick. Launch. Monitor.</p>
 
+<p align="center"><img src="assets/bexe-preview.gif" alt="Bexe preview" width="50%"></p>
+
 Bexe is a lightweight terminal UI written in Rust for launching and monitoring [Basalt](https://github.com/jesdga95/basalt) inference servers.
 
 Browse configurations, preview model settings, launch inference servers and monitor live performance — all without leaving your terminal.
