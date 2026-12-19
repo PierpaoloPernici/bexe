@@ -1,0 +1,141 @@
+# Bexe
+
+Bexe is a cross-platform Rust terminal application for organizing, launching
+and monitoring Basalt configurations. Its first milestone replaces the local
+`../run.sh` workflow while preserving Rex integration.
+
+This document is the project plan and contributor guide. The milestones below
+describe planned behavior. Keep the roadmap current as features ship.
+
+## Project boundaries
+
+- Read the parent project's AGENTS.md and CONTRIBUTING.md. Check the Basalt
+  implementation, documentation and tests in `../` before changing integrations.
+  Use `../run.sh` as the behavioral reference during migration.
+- Keep Bexe independent. Do not modify Basalt, its configurations or the
+  original launcher without explicit authorization. Invoke Basalt directly.
+- Target Linux, Windows and macOS for Bexe. Local inference requires a
+  compatible Basalt installation. Keep development and tests usable without
+  Basalt, Rex or an NVIDIA GPU.
+- Prefer portable Rust libraries and path handling. Isolate OS-specific process
+  and terminal behavior. Avoid shell dependencies and hard-coded machine paths.
+  Rex is optional. Keep the telemetry client independent of local process
+  ownership so future remote monitoring is possible.
+
+## Hardware data policy
+
+**Basalt is the sole source of hardware information and runtime telemetry.**
+
+Before Basalt starts, Bexe may optionally show generic information already
+available from the OS through portable APIs, such as OS name, architecture
+and system memory. This exception ends at startup. The configuration preview
+may show declared device settings, clearly distinguished from detected hardware.
+
+- Never discover inference devices, poll sensors or estimate missing hardware
+  values. Do not use NVML, CUDA, vendor SDKs, nvidia-smi or equivalent utilities.
+- Render the devices Basalt reports without assuming a vendor, model or count.
+  Show unavailable values as unavailable, including during loading, API errors
+  and missing or partial responses. Never substitute zero or local measurements.
+- Apply this policy to future widgets, history, comparisons and remote sessions.
+
+## Architecture
+
+Start with one Rust 2024 crate. Prefer Tokio for asynchronous work, Clap for
+arguments, Ratatui and Crossterm for the terminal, Serde and Reqwest for data
+and HTTP, and tracing for internal diagnostics. Check portability before adding
+dependencies. Introduce modules as their responsibilities become necessary.
+
+| Module | Responsibility |
+| --- | --- |
+| `cli` | Parse commands and preserve forwarded arguments |
+| `config` | Discover, read and summarize Basalt configurations |
+| `launcher` | Spawn, supervise, stop and reap the server |
+| `integration::rex` | Handle tab handoff, titles and status reports |
+| `telemetry` | Read Basalt HTTP responses into typed snapshots |
+| `logs` | Collect both output streams and classify log records |
+| `app` | Own state and process input, lifecycle, log and telemetry events |
+| `tui` | Render screens and reusable widgets from application state |
+| `platform` | Isolate necessary OS-specific operations |
+
+Keep rendering free of network and process operations. Run supervision and
+telemetry independently of the TUI. Bound log storage and keep draining both
+streams while scrolling or waiting for HTTP. Avoid speculative abstractions.
+
+## Milestone 1 — Interactive launcher
+
+### Commands and selection
+
+| Command | Behavior |
+| --- | --- |
+| `bexe` | Open the interactive configuration picker |
+| `bexe list` | Print discovered configurations |
+| `bexe run <config>` | Launch the specified file directly |
+| `bexe run <config> -- --port 9000` | Forward extra arguments to Basalt |
+
+Discover `basalt_config*.json` in the Basalt root. Exclude totals files in
+any naming position and unrelated JSON. Respect Basalt's JSON reader, including
+UTF-8 BOM and line comments outside strings. Flag invalid configurations
+without breaking discovery. Leave full engine validation to Basalt.
+
+Show a searchable list with a preview of declared model, context, quantization,
+devices, host, port and path when available. Use arrows to navigate, / to
+search, Enter to launch and q to cancel. Select in the current terminal before
+opening Rex. Cancellation must leave no child or tab behind.
+
+### Process and Rex
+
+- Run the platform's Basalt executable from the Basalt root with arguments
+  equivalent to `bin/basalt serve --api-key-file .api-key --config <config>`.
+  Append forwarded arguments unchanged. Resolve the effective host and port
+  using Basalt's CLI, configuration and default precedence.
+- Keep secrets out of arguments, Rex environment records, logs and diagnostics.
+  Use the key file for authenticated requests. Never commit credentials.
+- Inside Rex, hand off the resolved selection once through `rex run`, keep the
+  tab open and return the caller's prompt immediately. Guard against recursion.
+  Move the new tab to index 1 on a best-effort basis. Run locally if handoff
+  fails or Rex is absent. Emit Rex control sequences only inside Rex.
+- Preserve OSC 2 titles and OSC 7501 reports with app ID `log` and Base64
+  UTF-8 messages. Report working during serving, done on success, idle on
+  intentional interruption (130 or 143), and error on other failures.
+- Forward stop requests, reap the child, stop background tasks, restore the
+  terminal on every exit path and propagate the server exit status locally.
+  Provide plain output for noninteractive direct launches.
+
+### Dashboard
+
+| Widget | Source and behavior |
+| --- | --- |
+| Status and model | `/health` for startup, loading progress and active model, plus live activity from `/metrics` |
+| Session | Effective port and locally supervised process uptime |
+| Requests | Active, queued and completed requests from `/metrics` |
+| Generation | Current tokens per second from `/metrics` |
+| GPU and VRAM | Per-device utilization and used/total memory from `/metrics` |
+| Logs | Colorized server stdout and stderr with bounded scrollback |
+
+Use the effective API listener. Distinguish HTTP availability from model
+readiness using the health payload. Handle startup 503 responses, lazy loading,
+timeouts and authentication failures without stopping the server. Keep logs
+visible while metrics are unavailable. Adapt the layout to terminal size.
+
+Follow Basalt's explicit severity markers and server labels. Respect NO_COLOR.
+Support arrow scrolling, End to resume following and Ctrl+C to stop.
+
+## Later milestones
+
+2. **Configuration management.** Add favorites, groups, advanced search,
+   creation, duplication, editing, validation, comparison and saved preferences.
+3. **Monitoring.** Add time series for Basalt-reported metrics, concurrent
+   request details, session history and configuration comparisons.
+
+## Verification
+
+- Once the crate exists, run `cargo fmt --check`, `cargo clippy` and `cargo test`.
+- Test discovery with valid, commented, malformed and totals files. Cover
+  selection, cancellation, argument boundaries, paths with spaces and overrides.
+- Use simulated children and Rex responses to test handoff, fallback, exit
+  codes, interruption, stream draining and terminal restoration.
+- Use mock HTTP responses for startup, ready, idle, generation, missing fields,
+  multiple GPUs, authorization errors and outages. Verify that absent metrics
+  never trigger local hardware probes. Test narrow terminals and plain output.
+- Verify the complete workflow with real Basalt and Rex where available.
+  Report which checks ran and distinguish simulated results from live checks.
