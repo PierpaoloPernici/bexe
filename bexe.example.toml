@@ -1,0 +1,10 @@
+# Copy to bexe.toml and adjust local paths.
+# Relative paths are resolved from basalt_root.
+basalt_root = ".."
+basalt_exe = "bin/basalt"
+default_config = "basalt_config.json"
+config_dir = "."
+config_pattern = "basalt_config*.json"
+api_key_file = ".api-key"
+python = "python3"
+rex = "auto"

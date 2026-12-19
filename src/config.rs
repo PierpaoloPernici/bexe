@@ -1,0 +1,531 @@
+//! Bexe settings and Basalt configuration discovery.
+//!
+//! The TOML file in this module belongs to Bexe. Basalt configuration files
+//! remain JSON and are parsed here only to build a small, non-secret preview.
+
+use glob::glob;
+use serde::Deserialize;
+use serde_json::{Map, Value};
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum ConfigError {
+    #[error("cannot read {path}: {source}")]
+    Read {
+        path: String,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("invalid configuration {path}: {message}")]
+    Invalid { path: String, message: String },
+    #[error("invalid discovery pattern {pattern}: {message}")]
+    Pattern { pattern: String, message: String },
+}
+
+impl ConfigError {
+    fn invalid(path: &Path, message: impl Into<String>) -> Self {
+        Self::Invalid {
+            path: path.display().to_string(),
+            message: message.into(),
+        }
+    }
+
+    fn read(path: &Path, source: std::io::Error) -> Self {
+        Self::Read {
+            path: path.display().to_string(),
+            source,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum RexMode {
+    #[default]
+    Auto,
+    Always,
+    Never,
+}
+
+/// Local launcher settings. Paths are resolved when the TOML file is loaded.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct BexeConfig {
+    pub basalt_root: PathBuf,
+    pub basalt_exe: PathBuf,
+    pub default_config: PathBuf,
+    pub config_dir: PathBuf,
+    pub config_pattern: String,
+    pub api_key_file: PathBuf,
+    pub python: Option<String>,
+    pub rex: RexMode,
+}
+
+impl Default for BexeConfig {
+    fn default() -> Self {
+        Self {
+            basalt_root: PathBuf::from(".."),
+            basalt_exe: PathBuf::from(if cfg!(windows) {
+                "bin/basalt.exe"
+            } else {
+                "bin/basalt"
+            }),
+            default_config: PathBuf::from("basalt_config.json"),
+            config_dir: PathBuf::from("."),
+            config_pattern: String::from("basalt_config*.json"),
+            api_key_file: PathBuf::from(".api-key"),
+            python: None,
+            rex: RexMode::Auto,
+        }
+    }
+}
+
+impl BexeConfig {
+    /// Reads a Bexe TOML file and resolves its paths relative to that file and
+    /// then relative to `basalt_root`.
+    pub fn load(path: impl AsRef<Path>) -> Result<Self, ConfigError> {
+        let path = path.as_ref();
+        let bytes = fs::read(path).map_err(|source| ConfigError::read(path, source))?;
+        let text = String::from_utf8(bytes)
+            .map_err(|error| ConfigError::invalid(path, format!("not valid UTF-8: {error}")))?;
+        let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+        let mut config: Self = toml::from_str(text)
+            .map_err(|error| ConfigError::invalid(path, format!("invalid TOML: {error}")))?;
+        let absolute =
+            std::path::absolute(path).map_err(|source| ConfigError::read(path, source))?;
+        let base = absolute.parent().unwrap_or_else(|| Path::new("."));
+        config.resolve(base);
+        Ok(config)
+    }
+
+    fn resolve(&mut self, base: &Path) {
+        let root = resolve_path(base, &self.basalt_root);
+        self.basalt_exe = resolve_path(&root, &self.basalt_exe);
+        self.default_config = resolve_path(&root, &self.default_config);
+        self.config_dir = resolve_path(&root, &self.config_dir);
+        self.api_key_file = resolve_path(&root, &self.api_key_file);
+        self.basalt_root = root;
+    }
+}
+
+fn resolve_path(base: &Path, path: &Path) -> PathBuf {
+    let joined = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        base.join(path)
+    };
+    normalize_path(&joined)
+}
+
+/// Lexically removes `.` and `..` without touching the filesystem or following
+/// symlinks. This keeps paths with spaces intact and works on every platform.
+fn normalize_path(path: &Path) -> PathBuf {
+    let mut result = PathBuf::new();
+    let mut normal_components = 0usize;
+    for component in path.components() {
+        match component {
+            Component::Prefix(_) | Component::RootDir => {
+                result.push(component.as_os_str());
+                normal_components = 0;
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if normal_components > 0 {
+                    result.pop();
+                    normal_components -= 1;
+                } else if !result.has_root() {
+                    result.push(component.as_os_str());
+                }
+            }
+            Component::Normal(_) => {
+                result.push(component.as_os_str());
+                normal_components += 1;
+            }
+        }
+    }
+    result
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelPreview {
+    pub model: String,
+    pub alias: Option<String>,
+    pub context: Option<String>,
+    pub quantization: Option<String>,
+    pub devices: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigPreview {
+    pub path: PathBuf,
+    pub host: Option<String>,
+    pub port: Option<String>,
+    pub models: Vec<ModelPreview>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DiscoveredConfig {
+    Valid(ConfigPreview),
+    Invalid { path: PathBuf, error: String },
+}
+
+impl DiscoveredConfig {
+    pub fn path(&self) -> &Path {
+        match self {
+            Self::Valid(preview) => &preview.path,
+            Self::Invalid { path, .. } => path,
+        }
+    }
+
+    pub fn preview(&self) -> Option<&ConfigPreview> {
+        match self {
+            Self::Valid(preview) => Some(preview),
+            Self::Invalid { .. } => None,
+        }
+    }
+
+    pub fn error(&self) -> Option<&str> {
+        match self {
+            Self::Valid(_) => None,
+            Self::Invalid { error, .. } => Some(error),
+        }
+    }
+}
+
+/// Discovers Basalt JSON files matching the configured pattern. A malformed
+/// file produces an `Invalid` entry and does not stop the other files.
+pub fn discover(config: &BexeConfig) -> Result<Vec<DiscoveredConfig>, ConfigError> {
+    let pattern = config.config_dir.join(&config.config_pattern);
+    let pattern_text = pattern.to_string_lossy().into_owned();
+    let paths = glob(&pattern_text).map_err(|error| ConfigError::Pattern {
+        pattern: pattern_text.clone(),
+        message: error.to_string(),
+    })?;
+    let mut discovered = Vec::new();
+    for path in paths {
+        let path =
+            path.map_err(|error| ConfigError::invalid(error.path(), error.error().to_string()))?;
+        if !path.is_file() || is_totals_file(&path) {
+            continue;
+        }
+        let entry = match read_basalt_config(&path) {
+            Ok(preview) => DiscoveredConfig::Valid(preview),
+            Err(error) => DiscoveredConfig::Invalid {
+                path: path.clone(),
+                error: error.to_string(),
+            },
+        };
+        discovered.push(entry);
+    }
+    discovered.sort_by(|left, right| left.path().cmp(right.path()));
+    Ok(discovered)
+}
+
+fn is_totals_file(path: &Path) -> bool {
+    path.file_name()
+        .map(|name| name.to_string_lossy().to_ascii_lowercase())
+        .is_some_and(|name| {
+            name.split(|character: char| !character.is_ascii_alphanumeric())
+                .any(|part| part == "totals")
+        })
+}
+
+/// Reads one Basalt JSON file and returns only declared, non-secret preview
+/// fields. Full engine and setting validation is intentionally left to Basalt.
+pub fn read_basalt_config(path: &Path) -> Result<ConfigPreview, ConfigError> {
+    let bytes = fs::read(path).map_err(|source| ConfigError::read(path, source))?;
+    let text = String::from_utf8(bytes)
+        .map_err(|error| ConfigError::invalid(path, format!("not valid UTF-8: {error}")))?;
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    let cleaned = strip_line_comments(text);
+    let value: Value = serde_json::from_str(&cleaned)
+        .map_err(|error| ConfigError::invalid(path, format!("not valid JSON: {error}")))?;
+    preview_from_value(&value, path)
+}
+
+/// Blanks `//` comments outside strings while preserving line and column
+/// positions for the JSON parser.
+fn strip_line_comments(text: &str) -> String {
+    let characters: Vec<char> = text.chars().collect();
+    let mut output = characters.clone();
+    let mut quoted = false;
+    let mut escaped = false;
+    let mut index = 0usize;
+    while index < characters.len() {
+        let character = characters[index];
+        if quoted {
+            if escaped {
+                escaped = false;
+            } else if character == '\\' {
+                escaped = true;
+            } else if character == '"' {
+                quoted = false;
+            }
+            index += 1;
+            continue;
+        }
+        if character == '"' {
+            quoted = true;
+            index += 1;
+            continue;
+        }
+        if character == '/' && characters.get(index + 1) == Some(&'/') {
+            while index < characters.len() && characters[index] != '\n' {
+                output[index] = ' ';
+                index += 1;
+            }
+            continue;
+        }
+        index += 1;
+    }
+    output.into_iter().collect()
+}
+
+fn preview_from_value(value: &Value, path: &Path) -> Result<ConfigPreview, ConfigError> {
+    let root = value
+        .as_object()
+        .ok_or_else(|| ConfigError::invalid(path, "expected a JSON object"))?;
+    if let Some(version) = root.get("version") {
+        if version.as_u64() != Some(2) {
+            return Err(ConfigError::invalid(
+                path,
+                "Basalt configuration version must be 2",
+            ));
+        }
+    }
+    for key in root.keys() {
+        if !matches!(key.as_str(), "version" | "server" | "engine" | "models") {
+            return Err(ConfigError::invalid(
+                path,
+                format!("unexpected top-level key {key:?}"),
+            ));
+        }
+    }
+    let server = section(root.get("server"), "server", path)?;
+    let engine = section(root.get("engine"), "engine", path)?;
+    let models = root
+        .get("models")
+        .and_then(Value::as_array)
+        .filter(|models| !models.is_empty())
+        .ok_or_else(|| ConfigError::invalid(path, "\"models\" must be a non-empty array"))?;
+    let mut previews = Vec::with_capacity(models.len());
+    for (index, model) in models.iter().enumerate() {
+        let object = model.as_object().ok_or_else(|| {
+            ConfigError::invalid(path, format!("models[{index}] must be an object"))
+        })?;
+        reject_api_keys(object, path)?;
+        let entry = normalized_map(object);
+        let model_name = entry
+            .get("model")
+            .and_then(|value| value.as_str())
+            .filter(|name| !name.trim().is_empty())
+            .ok_or_else(|| {
+                ConfigError::invalid(path, format!("models[{index}] needs a model path"))
+            })?;
+        previews.push(ModelPreview {
+            model: model_name.to_owned(),
+            alias: entry.get("alias").and_then(|value| value_text(value)),
+            context: setting_text(&entry, &engine, "max-context"),
+            quantization: setting_text(&entry, &engine, "kv"),
+            devices: setting_text(&entry, &engine, "gpu"),
+        });
+    }
+    Ok(ConfigPreview {
+        path: path.to_path_buf(),
+        host: server.get("host").and_then(|value| value_text(value)),
+        port: server.get("port").and_then(|value| value_text(value)),
+        models: previews,
+    })
+}
+
+fn section<'a>(
+    value: Option<&'a Value>,
+    name: &str,
+    path: &Path,
+) -> Result<HashMap<String, &'a Value>, ConfigError> {
+    match value {
+        None => Ok(HashMap::new()),
+        Some(Value::Object(object)) => {
+            reject_api_keys(object, path)?;
+            Ok(normalized_map(object))
+        }
+        Some(_) => Err(ConfigError::invalid(
+            path,
+            format!("\"{name}\" must be an object"),
+        )),
+    }
+}
+
+fn normalized_map(map: &Map<String, Value>) -> HashMap<String, &Value> {
+    map.iter()
+        .map(|(key, value)| (normalize_key(key), value))
+        .collect()
+}
+
+fn normalize_key(key: &str) -> String {
+    let key = key.trim().to_lowercase().replace('_', "-");
+    key.strip_prefix("--").unwrap_or(&key).to_owned()
+}
+
+fn reject_api_keys(map: &Map<String, Value>, path: &Path) -> Result<(), ConfigError> {
+    if map.keys().any(|key| {
+        key.chars()
+            .filter(char::is_ascii_alphabetic)
+            .collect::<String>()
+            .to_lowercase()
+            .starts_with("apikey")
+    }) {
+        return Err(ConfigError::invalid(
+            path,
+            "API keys cannot be set in a Basalt config file; use a key file",
+        ));
+    }
+    Ok(())
+}
+
+fn setting_text<'a>(
+    entry: &HashMap<String, &'a Value>,
+    shared: &HashMap<String, &'a Value>,
+    key: &str,
+) -> Option<String> {
+    entry
+        .get(key)
+        .or_else(|| shared.get(key))
+        .and_then(|value| value_text(value))
+}
+
+fn value_text(value: &Value) -> Option<String> {
+    match value {
+        Value::String(text) => Some(text.clone()),
+        Value::Number(number) => Some(number.to_string()),
+        Value::Bool(boolean) => Some(boolean.to_string()),
+        Value::Array(values) => values
+            .iter()
+            .map(value_text)
+            .collect::<Option<Vec<_>>>()
+            .map(|values| values.join(",")),
+        Value::Null | Value::Object(_) => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    fn write(path: &Path, contents: impl AsRef<[u8]>) {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(path, contents).unwrap();
+    }
+
+    #[test]
+    fn loads_toml_and_resolves_paths() {
+        let temporary = tempdir().unwrap();
+        let root = temporary.path().join("basalt");
+        let app = root.join("brunner");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&app).unwrap();
+        let file = app.join("bexe.toml");
+        write(
+            &file,
+            r#"
+basalt_root = ".."
+basalt_exe = "bin/basalt"
+default_config = "configs/main.json"
+config_dir = "configs"
+config_pattern = "basalt_config*.json"
+api_key_file = "secrets/key.txt"
+python = "python3"
+rex = "never"
+"#,
+        );
+
+        let config = BexeConfig::load(&file).unwrap();
+        assert_eq!(config.basalt_root, root);
+        assert_eq!(config.basalt_exe, root.join("bin/basalt"));
+        assert_eq!(config.default_config, root.join("configs/main.json"));
+        assert_eq!(config.config_dir, root.join("configs"));
+        assert_eq!(config.api_key_file, root.join("secrets/key.txt"));
+        assert_eq!(config.python.as_deref(), Some("python3"));
+        assert_eq!(config.rex, RexMode::Never);
+    }
+
+    #[test]
+    fn rejects_unknown_toml_fields() {
+        let temporary = tempdir().unwrap();
+        let file = temporary.path().join("bexe.toml");
+        write(&file, "unknown_setting = true\n");
+        assert!(BexeConfig::load(file).is_err());
+    }
+
+    #[test]
+    fn discovery_handles_bom_comments_invalid_files_and_totals() {
+        let temporary = tempdir().unwrap();
+        let root = temporary.path().join("config dir");
+        fs::create_dir_all(&root).unwrap();
+        let valid = root.join("basalt_config.valid config.json");
+        write(
+            &valid,
+            b"\xef\xbb\xbf// header\n{\n  \"version\": 2,\n  \"server\": {\"host\": \"0.0.0.0\", \"port\": 9000},\n  \"engine\": {\"max-context\": 8192, \"kv\": \"fp16\", \"gpu\": \"0\"},\n  \"models\": [{\n    \"model\": \"models/my model.basalt\",\n    \"alias\": \"https://example.test/a//b\",\n    \"max_context\": 16384,\n    \"kv\": \"int8\",\n    \"gpu\": [0, 1]\n  }] // end\n}\n",
+        );
+        write(&root.join("basalt_config.bad.json"), "{ not json");
+        for name in [
+            "basalt_config.first.totals.json",
+            "basalt_config.totals.second.json",
+            "basalt_config.totals.json",
+        ] {
+            write(&root.join(name), "{}");
+        }
+        write(&root.join("other.json"), "{}");
+
+        let config = BexeConfig {
+            config_dir: root.clone(),
+            ..BexeConfig::default()
+        };
+        let entries = discover(&config).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert!(entries.iter().all(|entry| !is_totals_file(entry.path())));
+        let preview = entries
+            .iter()
+            .find_map(DiscoveredConfig::preview)
+            .expect("valid preview");
+        assert_eq!(preview.path, valid);
+        assert_eq!(preview.host.as_deref(), Some("0.0.0.0"));
+        assert_eq!(preview.port.as_deref(), Some("9000"));
+        assert_eq!(preview.models.len(), 1);
+        let model = &preview.models[0];
+        assert_eq!(model.model, "models/my model.basalt");
+        assert_eq!(model.alias.as_deref(), Some("https://example.test/a//b"));
+        assert_eq!(model.context.as_deref(), Some("16384"));
+        assert_eq!(model.quantization.as_deref(), Some("int8"));
+        assert_eq!(model.devices.as_deref(), Some("0,1"));
+        assert!(entries.iter().any(|entry| entry.error().is_some()));
+    }
+
+    #[test]
+    fn api_key_errors_do_not_disclose_the_value() {
+        let temporary = tempdir().unwrap();
+        let file = temporary.path().join("basalt_config.json");
+        write(
+            &file,
+            r#"{"version":2,"server":{"api-key":"do-not-disclose"},"models":[{"model":"m.basalt"}]}"#,
+        );
+        let error = read_basalt_config(&file).unwrap_err().to_string();
+        assert!(!error.contains("do-not-disclose"));
+        assert!(error.contains("API keys cannot be set"));
+    }
+
+    #[test]
+    fn totals_detection_uses_name_positions() {
+        assert!(is_totals_file(Path::new("basalt_config.model.totals.json")));
+        assert!(is_totals_file(Path::new("basalt_config.totals.model.json")));
+        assert!(is_totals_file(Path::new("basalt_config.totals.json")));
+        assert!(!is_totals_file(Path::new("basalt_config.model.json")));
+        assert!(!is_totals_file(Path::new("basalt_config.totalsmith.json")));
+    }
+}
