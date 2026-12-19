@@ -1,8 +1,8 @@
 <p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/bexe-logo-dark.png"><img src="assets/bexe-logo-light.png" alt="Bexe" width="420"></picture></p>
 
-**Your terminal cockpit for Basalt.**
+<p align="center"><strong>Your terminal cockpit for Basalt.</strong></p>
 
-Pick. Launch. Monitor.
+<p align="center">Pick. Launch. Monitor.</p>
 
 Bexe is a lightweight terminal UI written in Rust for launching and monitoring [Basalt](https://github.com/jesdga95/basalt) inference servers.
 
