@@ -4,21 +4,23 @@ use crate::{
     integration::rex::RexReporter,
     launcher::{self, Server},
     logs::Logs,
-    platform,
+    models as model_api, platform,
     telemetry::{Monitor, Snapshot},
 };
 use crossterm::event::{KeyCode, KeyEventKind, KeyModifiers};
+use ratatui::layout::Rect;
 use std::{
     ffi::OsString,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Panel {
     #[default]
     Logs,
     Stats,
+    Models,
 }
 
 struct View {
@@ -34,6 +36,13 @@ struct View {
     completed_at: Option<Instant>,
     effective_port: Option<String>,
     return_to_picker: bool,
+    model_state: models::State,
+    model_notice: Option<models::Notice>,
+    model_detail_overflow: bool,
+    pending_model: Option<model_api::PendingCommand>,
+    model_command_accepted: bool,
+    model_command_started: Option<Instant>,
+    gpu_count: Option<usize>,
 }
 
 impl Default for View {
@@ -51,6 +60,13 @@ impl Default for View {
             completed_at: None,
             effective_port: None,
             return_to_picker: true,
+            model_state: models::State::default(),
+            model_notice: None,
+            model_detail_overflow: false,
+            pending_model: None,
+            model_command_accepted: false,
+            model_command_started: None,
+            gpu_count: None,
         }
     }
 }
@@ -86,6 +102,11 @@ pub(super) fn run(
     };
     let start = Instant::now();
     let mut monitor = None;
+    let mut model_control = model_api::Controller::start(
+        effective_host.as_deref(),
+        effective_port,
+        config.api_key_file.clone(),
+    );
 
     loop {
         if let Some(process) = server.as_mut() {
@@ -99,6 +120,8 @@ pub(super) fn run(
                     format!("Failed ({exit})")
                 });
                 view.panel = Panel::Logs;
+                view.clear_model_command();
+                model_control.stop();
                 server = None;
                 monitor = None;
                 view.snapshot = Snapshot::default();
@@ -106,6 +129,7 @@ pub(super) fn run(
             } else if process.timed_out() || (shutdown.requested() && !view.stopping) {
                 process.stop()?;
                 view.stopping = true;
+                model_control.stop();
             }
         }
         if shutdown.requested() && server.is_none() {
@@ -124,6 +148,42 @@ pub(super) fn run(
         };
         if let Some(sample) = monitor.as_ref().and_then(Monitor::latest) {
             view.snapshot = sample;
+            view.confirm_model_command();
+        }
+        view.expire_model_command();
+        view.expire_model_notice();
+        if let Some(result) = model_control.poll()
+            && view
+                .pending_model
+                .as_ref()
+                .is_some_and(|pending| pending.request_id == result.request_id)
+        {
+            let action = view.pending_model.as_ref().map(|pending| pending.action);
+            let model_id = view
+                .pending_model
+                .as_ref()
+                .map(|pending| pending.model_id.clone())
+                .unwrap_or_default();
+            match result.result {
+                Ok(()) => {
+                    view.model_command_accepted = true;
+                    view.model_notice = Some(models::Notice::success(
+                        model_id.clone(),
+                        format!(
+                            "{} {} accepted; waiting for Basalt status",
+                            action.map_or("Command", |action| action.verb()),
+                            model_id
+                        ),
+                    ));
+                }
+                Err(error) => {
+                    view.clear_model_command();
+                    view.model_notice = Some(models::Notice::error(
+                        model_id.clone(),
+                        format!("{model_id}: {error}"),
+                    ));
+                }
+            }
         }
         if log_ready || view.snapshot.health.as_ref().is_some_and(|h| h.loaded) {
             rex.mark_ready();
@@ -151,36 +211,329 @@ pub(super) fn run(
                 };
                 process.stop()?;
                 view.stopping = true;
+                view.clear_model_command();
+                model_control.stop();
             }
-            _ => view.navigate(key),
+            _ => {
+                if let Some(command) = view.navigate(key) {
+                    match model_control.request(&command.model_id, command.action) {
+                        Ok(request_id) => {
+                            view.pending_model = Some(model_api::PendingCommand {
+                                request_id,
+                                model_id: command.model_id,
+                                action: command.action,
+                            });
+                            view.model_command_accepted = false;
+                            view.model_command_started = Some(Instant::now());
+                            view.model_notice = None;
+                        }
+                        Err(error) => {
+                            view.clear_model_command();
+                            view.model_notice = Some(models::Notice::error(
+                                command.model_id.clone(),
+                                format!("{}: {error}", command.model_id),
+                            ));
+                        }
+                    }
+                }
+            }
         }
     }
 }
 
 impl View {
-    fn navigate(&mut self, key: event::KeyEvent) {
-        match key.code {
-            KeyCode::Tab | KeyCode::BackTab | KeyCode::Char('l' | 'L')
-                if key.kind == KeyEventKind::Press && self.status.is_none() =>
-            {
-                self.panel = match self.panel {
-                    Panel::Logs => Panel::Stats,
-                    Panel::Stats => Panel::Logs,
-                };
+    fn clear_model_command(&mut self) {
+        self.pending_model = None;
+        self.model_command_accepted = false;
+        self.model_command_started = None;
+    }
+
+    fn confirm_model_command(&mut self) {
+        if !self.model_command_accepted {
+            return;
+        }
+        let Some(pending) = self.pending_model.clone() else {
+            self.model_command_accepted = false;
+            return;
+        };
+        let Some(models) = self.snapshot.models.as_deref() else {
+            return;
+        };
+        let Some(model) = models.iter().find(|model| model.id == pending.model_id) else {
+            return;
+        };
+        let confirmed = match pending.action {
+            model_api::Action::Load => {
+                model.status.value == "loading"
+                    || (model.raw_loaded() && !model.asleep && model.parked_mib.is_none())
             }
-            _ if self.panel == Panel::Stats => {}
-            KeyCode::Up => self.offset += 1,
-            KeyCode::Down => self.offset = self.offset.saturating_sub(1),
-            KeyCode::PageUp => self.offset += 10,
-            KeyCode::PageDown => self.offset = self.offset.saturating_sub(10),
-            KeyCode::End => self.offset = 0,
+            model_api::Action::Unload => model.status.value != "loaded",
+            model_api::Action::Sleep => {
+                model.raw_loaded() && model.asleep && model.parked_mib.is_none()
+            }
+            model_api::Action::Wake => {
+                model.raw_loaded() && !model.asleep && model.parked_mib.is_none()
+            }
+        };
+        if confirmed {
+            let model_id = pending.model_id.clone();
+            self.clear_model_command();
+            self.model_notice = Some(models::Notice::success(
+                model_id.clone(),
+                format!("{} {} confirmed by Basalt", pending.action.verb(), model_id),
+            ));
+        }
+    }
+
+    fn expire_model_notice(&mut self) {
+        if self
+            .model_notice
+            .as_ref()
+            .is_some_and(models::Notice::expired)
+        {
+            self.model_notice = None;
+        }
+    }
+
+    fn clear_success_notice(&mut self) {
+        if self
+            .model_notice
+            .as_ref()
+            .is_some_and(|notice| !notice.error)
+        {
+            self.model_notice = None;
+        }
+    }
+
+    fn observe_gpu_count(&mut self) {
+        if let Some(gpus) = self
+            .snapshot
+            .metrics
+            .as_ref()
+            .and_then(|metrics| metrics.hardware.as_ref())
+            .and_then(|hardware| hardware.gpus.as_ref())
+        {
+            self.gpu_count = Some(gpus.len());
+        }
+    }
+
+    fn expire_model_command(&mut self) {
+        if !self.model_command_accepted {
+            return;
+        }
+        let Some(pending) = self.pending_model.as_ref() else {
+            return;
+        };
+        let timeout = if pending.action == model_api::Action::Load {
+            model_api::LOAD_TIMEOUT
+        } else {
+            model_api::COMMAND_TIMEOUT
+        };
+        if self
+            .model_command_started
+            .is_some_and(|started| started.elapsed() >= timeout)
+        {
+            let model_id = pending.model_id.clone();
+            self.clear_model_command();
+            self.model_notice = Some(models::Notice::error(
+                model_id,
+                "Command confirmation timed out; check Basalt status",
+            ));
+        }
+    }
+
+    fn navigate(&mut self, key: event::KeyEvent) -> Option<model_api::ModelCommand> {
+        let press = key.kind == KeyEventKind::Press;
+        let plain = !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        match key.code {
+            KeyCode::Tab | KeyCode::BackTab if press && self.status.is_none() => {
+                let reverse = key.code == KeyCode::BackTab;
+                self.panel = match (self.panel, reverse) {
+                    (Panel::Logs, false) => Panel::Stats,
+                    (Panel::Stats, false) => Panel::Models,
+                    (Panel::Models, false) => Panel::Logs,
+                    (Panel::Logs, true) => Panel::Models,
+                    (Panel::Stats, true) => Panel::Logs,
+                    (Panel::Models, true) => Panel::Stats,
+                };
+                None
+            }
+            KeyCode::Char('m' | 'M') if press && plain && self.status.is_none() => {
+                self.panel = Panel::Models;
+                None
+            }
+            KeyCode::Char('l' | 'L') if press && plain && self.status.is_none() => {
+                self.panel = match self.panel {
+                    Panel::Models | Panel::Stats => Panel::Logs,
+                    Panel::Logs => Panel::Stats,
+                };
+                None
+            }
+            _ if self.panel == Panel::Models => self.navigate_models(key),
+            _ if self.panel == Panel::Stats => None,
+            KeyCode::Up if press || key.kind == KeyEventKind::Repeat => {
+                self.offset += 1;
+                None
+            }
+            KeyCode::Down if press || key.kind == KeyEventKind::Repeat => {
+                self.offset = self.offset.saturating_sub(1);
+                None
+            }
+            KeyCode::PageUp if press || key.kind == KeyEventKind::Repeat => {
+                self.offset += 10;
+                None
+            }
+            KeyCode::PageDown if press || key.kind == KeyEventKind::Repeat => {
+                self.offset = self.offset.saturating_sub(10);
+                None
+            }
+            KeyCode::End if press => {
+                self.offset = 0;
+                None
+            }
+            _ => None,
+        }
+    }
+
+    fn navigate_models(&mut self, key: event::KeyEvent) -> Option<model_api::ModelCommand> {
+        if self.status.is_some() || self.stopping {
+            return None;
+        }
+        let press = key.kind == KeyEventKind::Press;
+        let plain = !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        let models = self.snapshot.models.as_deref().unwrap_or(&[]);
+        let activity = self
+            .snapshot
+            .metrics
+            .as_ref()
+            .map(model_api::ModelActivity::from_metrics);
+        let activity = activity.as_ref();
+        match key.code {
+            KeyCode::Up if press || key.kind == KeyEventKind::Repeat => {
+                self.model_state.move_selection(models, -1);
+                self.clear_success_notice();
+                return None;
+            }
+            KeyCode::Down if press || key.kind == KeyEventKind::Repeat => {
+                self.model_state.move_selection(models, 1);
+                self.clear_success_notice();
+                return None;
+            }
+            KeyCode::PageUp if press || key.kind == KeyEventKind::Repeat => {
+                self.model_state.page_detail(-1);
+                return None;
+            }
+            KeyCode::PageDown if press || key.kind == KeyEventKind::Repeat => {
+                self.model_state.page_detail(1);
+                return None;
+            }
+            KeyCode::Home if press => {
+                self.model_state.home_detail();
+                return None;
+            }
             _ => {}
         }
+        let selected = self.model_state.selected(models).cloned();
+        let initializing = self
+            .snapshot
+            .health
+            .as_ref()
+            .is_some_and(|health| health.loading || health.status == "starting");
+        let blocked = model_api::controls_blocked_with_initialization(
+            models,
+            activity,
+            self.pending_model.is_some(),
+            initializing,
+        );
+        let action = match key.code {
+            KeyCode::Enter if press => selected
+                .as_ref()
+                .and_then(|model| model.primary_action(activity, blocked)),
+            KeyCode::Char('u' | 'U') if press && plain => selected.as_ref().and_then(|model| {
+                model
+                    .actions(activity, blocked)
+                    .contains(&model_api::Action::Unload)
+                    .then_some(model_api::Action::Unload)
+            }),
+            KeyCode::Char('s' | 'S') if press && plain => selected.as_ref().and_then(|model| {
+                model
+                    .actions(activity, blocked)
+                    .contains(&model_api::Action::Sleep)
+                    .then_some(model_api::Action::Sleep)
+            }),
+            _ => None,
+        }?;
+        Some(model_api::ModelCommand {
+            model_id: selected?.id,
+            action,
+        })
     }
 }
 
 fn number(n: Option<u64>) -> String {
     n.map_or("—".into(), |n| n.to_string())
+}
+
+fn dashboard_model(snapshot: &Snapshot) -> String {
+    let models = snapshot.models.as_deref();
+    if let Some(models) = models
+        && let Some(model) = models.iter().find(|model| model.status.value == "loading")
+    {
+        return model.id.clone();
+    }
+    if let Some(model) = snapshot
+        .health
+        .as_ref()
+        .filter(|health| health.loading)
+        .and_then(|health| health.model.clone())
+    {
+        return model;
+    }
+    if let Some(models) = models {
+        let loaded: Vec<_> = models
+            .iter()
+            .filter(|model| model.raw_loaded() && model.parked_mib.is_none())
+            .collect();
+        if loaded.is_empty() {
+            return "No model loaded".into();
+        }
+        if let Some(engine) = snapshot
+            .metrics
+            .as_ref()
+            .and_then(|metrics| metrics.engine.model.as_deref())
+            .filter(|id| !id.is_empty())
+            && loaded.iter().any(|model| model.id == engine)
+        {
+            return engine.to_owned();
+        }
+        if loaded.len() == 1 {
+            return loaded[0].id.clone();
+        }
+        return format!("{} models loaded", loaded.len());
+    }
+    if let Some(engine) = snapshot
+        .metrics
+        .as_ref()
+        .and_then(|metrics| metrics.engine.model.as_deref())
+        .filter(|id| !id.is_empty())
+        && snapshot.health.as_ref().is_none_or(|health| health.loaded)
+    {
+        return engine.to_owned();
+    }
+    if let Some(health) = snapshot.health.as_ref() {
+        if health.loaded {
+            return health
+                .model
+                .clone()
+                .unwrap_or_else(|| "Model unavailable".into());
+        }
+        return "No model loaded".into();
+    }
+    "Model unavailable".into()
 }
 
 fn draw(frame: &mut Frame, preview: &ConfigPreview, view: &mut View, logs: &Logs) {
@@ -237,6 +590,7 @@ fn draw(frame: &mut Frame, preview: &ConfigPreview, view: &mut View, logs: &Logs
         .is_some_and(|t| t.elapsed() < Duration::from_secs(2))
         && logs.progress.is_none()
         && view.status.is_none();
+    view.observe_gpu_count();
     let snapshot = &view.snapshot;
     let state = view.status.clone().unwrap_or_else(|| {
         if view.stopping {
@@ -249,12 +603,7 @@ fn draw(frame: &mut Frame, preview: &ConfigPreview, view: &mut View, logs: &Logs
             snapshot.state()
         }
     });
-    let model = snapshot
-        .health
-        .as_ref()
-        .and_then(|h| h.model.clone())
-        .or_else(|| preview.models.first().map(model_name))
-        .unwrap_or_else(|| file_name(&preview.path));
+    let model = dashboard_model(snapshot);
     let sec = view.elapsed;
     let port = view
         .effective_port
@@ -320,30 +669,8 @@ fn draw(frame: &mut Frame, preview: &ConfigPreview, view: &mut View, logs: &Logs
             },
             muted,
         ));
-    }
-    if view.status.is_none() && !view.stopping {
-        let percent = if completed {
-            Some(100.)
-        } else {
-            snapshot
-                .health
-                .as_ref()
-                .filter(|h| h.loading)
-                .and_then(|h| h.percent)
-                .map(|p| p.clamp(0., 99.))
-        };
-        if let Some(p) = percent {
-            let width = usize::from(area.width.saturating_sub(10));
-            let filled = (p * width as f64 / 100.) as usize;
-            header.push(Line::from(vec![
-                Span::raw(" "),
-                Span::styled("━".repeat(filled), accent),
-                Span::styled("─".repeat(width - filled), tint(Color::Rgb(67, 80, 92))),
-                Span::styled(format!("  {p:3.0}%"), bold),
-            ]));
-        } else if let Some(progress) = &logs.progress {
-            header.push(Line::styled(progress.as_str(), accent));
-        }
+    } else {
+        header.push(Line::default());
     }
     if area.height >= 10 {
         header.push(Line::from(vec![
@@ -360,59 +687,92 @@ fn draw(frame: &mut Frame, preview: &ConfigPreview, view: &mut View, logs: &Logs
             muted,
         ));
     }
-    let split = area.width >= 110
-        && area.height >= 12
-        && !completed
-        && logs.progress.is_none()
-        && !snapshot.health.as_ref().is_some_and(|h| h.loading);
-    let mut hardware = Vec::new();
-    if let Some(gpus) = snapshot
+    // The GPU panel is stable: its height depends only on the terminal and on
+    // the number of devices Basalt has reported, not on loading or telemetry gaps.
+    let split = area.width >= 110 && area.height >= 12;
+    let gpu_slots = view.gpu_count.unwrap_or(0);
+    let current_gpus = snapshot
         .metrics
         .as_ref()
-        .and_then(|m| m.hardware.as_ref())
-        .and_then(|h| h.gpus.as_ref())
-    {
-        for (i, g) in gpus.iter().enumerate() {
-            let gib = |bytes: Option<u64>| {
-                bytes.map_or("—".into(), |n| format!("{:.1}", n as f64 / 1073741824.))
-            };
-            let util = reading(g.util, "%");
-            let temp = reading(g.temp, "°C");
-            let power = reading(g.power, " W");
-            let memory = format!("{} / {} GiB", gib(g.mem_used), gib(g.mem_total));
-            if split {
-                let limit = g
-                    .power_limit
-                    .map_or(String::new(), |n| format!(" / {n:.0} W"));
-                hardware.push(Line::from(vec![
-                    Span::styled(format!(" GPU {i}    "), bold),
-                    Span::raw(format!("{temp}    {power}{limit}    ")),
-                    Span::styled(g.name.as_deref().unwrap_or(""), muted),
-                ]));
-                let width = usize::from(area.width / 2).saturating_sub(32).min(32);
-                hardware.push(meter(
-                    "LOAD",
-                    g.util.map(|n| n / 100.),
-                    util,
-                    width,
-                    accent,
-                    muted,
-                ));
-                let ratio = g
-                    .mem_used
-                    .zip(g.mem_total)
-                    .filter(|(_, t)| *t > 0)
-                    .map(|(u, t)| u as f64 / t as f64);
-                hardware.push(meter("VRAM", ratio, memory, width, accent, muted));
-            } else {
-                header.push(Line::styled(
-                    format!(" GPU {i}  {util}   VRAM {memory}   {temp}   {power}"),
-                    muted,
-                ));
+        .and_then(|metrics| metrics.hardware.as_ref())
+        .and_then(|hardware| hardware.gpus.as_ref())
+        .map(Vec::as_slice);
+    let mut hardware = Vec::new();
+    let gib = |bytes: Option<u64>| {
+        bytes.map_or("—".into(), |n| format!("{:.1}", n as f64 / 1073741824.))
+    };
+    if split {
+        let width = usize::from(area.width / 2).saturating_sub(32).min(32);
+        if gpu_slots == 0 {
+            hardware.push(Line::styled(" GPU unavailable", muted));
+        } else {
+            for i in 0..gpu_slots {
+                match current_gpus.and_then(|gpus| gpus.get(i)) {
+                    Some(gpu) => {
+                        let util = reading(gpu.util, "%");
+                        let temp = reading(gpu.temp, "°C");
+                        let power = reading(gpu.power, " W");
+                        let memory = format!("{} / {} GiB", gib(gpu.mem_used), gib(gpu.mem_total));
+                        let limit = gpu
+                            .power_limit
+                            .map_or(String::new(), |n| format!(" / {n:.0} W"));
+                        hardware.push(Line::from(vec![
+                            Span::styled(format!(" GPU {i}    "), bold),
+                            Span::raw(format!("{temp}    {power}{limit}    ")),
+                            Span::styled(gpu.name.as_deref().unwrap_or(""), muted),
+                        ]));
+                        hardware.push(meter(
+                            "LOAD",
+                            gpu.util.map(|n| n / 100.),
+                            util,
+                            width,
+                            accent,
+                            muted,
+                        ));
+                        let ratio = gpu
+                            .mem_used
+                            .zip(gpu.mem_total)
+                            .filter(|(_, t)| *t > 0)
+                            .map(|(u, t)| u as f64 / t as f64);
+                        hardware.push(meter("VRAM", ratio, memory, width, accent, muted));
+                    }
+                    None => {
+                        hardware.push(Line::styled(format!(" GPU {i}     —"), muted));
+                        hardware.push(meter("LOAD", None, "—".into(), width, accent, muted));
+                        hardware.push(meter(
+                            "VRAM",
+                            None,
+                            "— / — GiB".into(),
+                            width,
+                            accent,
+                            muted,
+                        ));
+                    }
+                }
             }
         }
+    } else if gpu_slots == 0 {
+        hardware.push(Line::styled(" GPU unavailable", muted));
+    } else {
+        for i in 0..gpu_slots {
+            let line = match current_gpus.and_then(|gpus| gpus.get(i)) {
+                Some(gpu) => {
+                    let util = reading(gpu.util, "%");
+                    let temp = reading(gpu.temp, "°C");
+                    let power = reading(gpu.power, " W");
+                    let memory = format!("{} / {} GiB", gib(gpu.mem_used), gib(gpu.mem_total));
+                    format!(" GPU {i}  {util}   VRAM {memory}   {temp}   {power}")
+                }
+                None => format!(" GPU {i}  —   VRAM — / — GiB   —   —"),
+            };
+            hardware.push(Line::styled(line, muted));
+        }
     }
-    let info_height = header.len().max(hardware.len());
+    let info_height = if split {
+        header.len().max(hardware.len())
+    } else {
+        header.len() + hardware.len()
+    };
     let spacing = u16::from(framed && area.height >= 14);
     let [top, body, footer] = Layout::vertical([
         Constraint::Length((info_height as u16 + spacing).min(area.height.saturating_sub(4))),
@@ -420,13 +780,18 @@ fn draw(frame: &mut Frame, preview: &ConfigPreview, view: &mut View, logs: &Logs
         Constraint::Length(1),
     ])
     .areas(area);
-    let [top, side] = Layout::horizontal([
-        Constraint::Percentage(if hardware.is_empty() { 100 } else { 50 }),
-        Constraint::Min(0),
-    ])
-    .areas(top);
-    frame.render_widget(Paragraph::new(header), top);
-    frame.render_widget(Paragraph::new(hardware), side);
+    if split {
+        let [left, right] =
+            Layout::horizontal([Constraint::Percentage(50), Constraint::Min(0)]).areas(top);
+        frame.render_widget(Paragraph::new(header), left);
+        frame.render_widget(Paragraph::new(hardware), right);
+    } else {
+        let head_height = (header.len() as u16).min(top.height);
+        let [head, gpu_area] =
+            Layout::vertical([Constraint::Length(head_height), Constraint::Min(0)]).areas(top);
+        frame.render_widget(Paragraph::new(header), head);
+        frame.render_widget(Paragraph::new(hardware), gpu_area);
+    }
     let [body, divider] = Layout::vertical([
         Constraint::Min(0),
         Constraint::Length(u16::from(body.height >= 6)),
@@ -448,6 +813,15 @@ fn draw(frame: &mut Frame, preview: &ConfigPreview, view: &mut View, logs: &Logs
     let mut tabs = vec![Span::styled(" Logs ", tab(Panel::Logs))];
     if view.status.is_none() {
         tabs.push(Span::styled(" Stats ", tab(Panel::Stats)));
+        let count = snapshot.models.as_ref().map_or(0, Vec::len);
+        tabs.push(Span::styled(
+            if count > 0 {
+                format!(" Models ({count}) ")
+            } else {
+                " Models ".into()
+            },
+            tab(Panel::Models),
+        ));
     }
     if view.panel == Panel::Logs && view.offset > 0 {
         tabs.push(Span::styled(" paused ", muted));
@@ -458,11 +832,49 @@ fn draw(frame: &mut Frame, preview: &ConfigPreview, view: &mut View, logs: &Logs
         .title(Line::from(tabs));
     let content = block.inner(body);
     frame.render_widget(block, body);
-    let body = content;
-    if view.panel == Panel::Stats {
+    // Leave one blank row under the tab bar in every tab, then keep symmetric
+    // horizontal margins inside the content area.
+    let body = if content.height > 2 {
+        Rect {
+            x: content.x,
+            y: content.y + 1,
+            width: content.width,
+            height: content.height - 1,
+        }
+    } else {
+        content
+    };
+    let selected_style = if color {
+        Style::default().bg(Color::Rgb(30, 37, 43))
+    } else {
+        bold.add_modifier(Modifier::REVERSED)
+    };
+    if view.panel == Panel::Models && view.status.is_none() {
+        let activity = snapshot
+            .metrics
+            .as_ref()
+            .map(model_api::ModelActivity::from_metrics);
+        view.model_detail_overflow = models::draw(
+            frame,
+            body,
+            snapshot.models.as_deref(),
+            activity.as_ref(),
+            &mut view.model_state,
+            view.pending_model.as_ref(),
+            view.model_notice.as_ref(),
+            snapshot.unauthorized,
+            snapshot.health.as_ref(),
+            logs.progress.as_deref(),
+            accent,
+            muted,
+            selected_style,
+            color,
+        );
+    } else if view.panel == Panel::Stats {
         stats::draw(frame, body, snapshot.metrics.as_ref(), accent, muted);
     } else {
-        let height = body.height as usize;
+        let log_area = horizontal_margin(body);
+        let height = log_area.height as usize;
         if view.offset > 0 {
             let added = logs.count.saturating_sub(view.count);
             view.offset += logs
@@ -470,7 +882,7 @@ fn draw(frame: &mut Frame, preview: &ConfigPreview, view: &mut View, logs: &Logs
                 .iter()
                 .rev()
                 .take(added)
-                .map(|s| wrap(s, body.width).len())
+                .map(|s| wrap(s, log_area.width).len())
                 .sum::<usize>();
         }
         view.count = logs.count;
@@ -480,7 +892,7 @@ fn draw(frame: &mut Frame, preview: &ConfigPreview, view: &mut View, logs: &Logs
             if rows.len() >= height {
                 break;
             }
-            let parts = wrap(s, body.width);
+            let parts = wrap(s, log_area.width);
             if seen + parts.len() <= view.offset {
                 seen += parts.len();
                 continue;
@@ -521,7 +933,7 @@ fn draw(frame: &mut Frame, preview: &ConfigPreview, view: &mut View, logs: &Logs
             return draw(frame, preview, view, logs);
         }
         rows.reverse();
-        frame.render_widget(List::new(rows), body);
+        frame.render_widget(List::new(rows), log_area);
     }
     let keys = if view.status.is_some() {
         if view.return_to_picker {
@@ -534,6 +946,44 @@ fn draw(frame: &mut Frame, preview: &ConfigPreview, view: &mut View, logs: &Logs
     } else {
         " Ctrl+C  Stop"
     };
+    let hints = if view.status.is_some() {
+        "   ↑↓ Scroll   End Follow".to_owned()
+    } else if view.stopping {
+        String::new()
+    } else {
+        match view.panel {
+            Panel::Models => {
+                let activity = snapshot
+                    .metrics
+                    .as_ref()
+                    .map(model_api::ModelActivity::from_metrics);
+                let model_rows = snapshot.models.as_deref().unwrap_or(&[]);
+                let mut hint = models::footer(
+                    model_rows,
+                    activity.as_ref(),
+                    &view.model_state,
+                    view.pending_model.as_ref(),
+                    snapshot
+                        .health
+                        .as_ref()
+                        .is_some_and(|health| health.loading || health.status == "starting"),
+                    area.width,
+                );
+                if view.model_detail_overflow && area.width >= 90 {
+                    hint.push_str("   PgUp/PgDn Detail");
+                }
+                hint
+            }
+            Panel::Stats => "   Tab Models   Shift+Tab Logs".into(),
+            Panel::Logs => {
+                if area.width < 76 {
+                    "   Tab Stats   M Models   ↑↓ Scroll   End Follow".into()
+                } else {
+                    "   Tab Stats   M Models    ↑↓ Scroll    PgUp/PgDn    End Follow".into()
+                }
+            }
+        }
+    };
     frame.render_widget(
         Line::from(vec![
             Span::styled(
@@ -544,18 +994,7 @@ fn draw(frame: &mut Frame, preview: &ConfigPreview, view: &mut View, logs: &Logs
                     bold.add_modifier(Modifier::REVERSED)
                 },
             ),
-            Span::styled(
-                if view.status.is_some() {
-                    "   ↑↓ Scroll   End Follow"
-                } else if view.panel == Panel::Stats {
-                    "   Tab Logs"
-                } else if area.width < 76 {
-                    "   Tab Stats   ↑↓ Scroll   End Follow"
-                } else {
-                    "    Tab Stats    ↑↓ Scroll    PgUp/PgDn    End Follow"
-                },
-                muted,
-            ),
+            Span::styled(hints, muted),
         ]),
         footer,
     );
@@ -626,6 +1065,259 @@ fn wrap(text: &str, width: u16) -> Vec<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn live_model(id: &str, status: &str) -> model_api::Model {
+        model_api::Model {
+            id: id.into(),
+            status: model_api::ModelStatus {
+                value: status.into(),
+                error: None,
+            },
+            ..Default::default()
+        }
+    }
+
+    fn preview() -> ConfigPreview {
+        ConfigPreview {
+            path: "test.json".into(),
+            host: None,
+            port: None,
+            models: vec![crate::config::ModelPreview {
+                model: "first.basalt".into(),
+                alias: Some("First configured".into()),
+                context: None,
+                quantization: None,
+                devices: None,
+            }],
+        }
+    }
+
+    #[test]
+    fn three_panels_cycle_in_both_directions_and_direct_keys() {
+        let mut view = View::default();
+        for (key, expected) in [
+            (KeyCode::Tab, Panel::Stats),
+            (KeyCode::Tab, Panel::Models),
+            (KeyCode::Tab, Panel::Logs),
+            (KeyCode::BackTab, Panel::Models),
+            (KeyCode::Char('m'), Panel::Models),
+            (KeyCode::Char('l'), Panel::Logs),
+            (KeyCode::Char('l'), Panel::Stats),
+            (KeyCode::Char('l'), Panel::Logs),
+        ] {
+            assert!(view.navigate(key.into()).is_none());
+            assert!(view.panel == expected);
+        }
+    }
+
+    #[test]
+    fn model_navigation_is_inert_but_enter_and_letter_keys_map_to_actions() {
+        let mut view = View {
+            panel: Panel::Models,
+            ..Default::default()
+        };
+        let models = vec![
+            live_model("loaded", "loaded"),
+            live_model("unloaded", "unloaded"),
+            live_model("asleep", "loaded"),
+            live_model("parked", "loaded"),
+        ];
+        view.snapshot.models = Some(models.clone());
+        view.model_state.sync(&models);
+        assert!(view.navigate(KeyCode::Down.into()).is_none());
+        let command = view.navigate(KeyCode::Enter.into()).unwrap();
+        assert_eq!(command.model_id, "unloaded");
+        assert_eq!(command.action, model_api::Action::Load);
+        assert!(view.navigate(KeyCode::Char('u').into()).is_none());
+
+        view.model_state.move_selection(&models, -1);
+        let command = view.navigate(KeyCode::Char('u').into()).unwrap();
+        assert_eq!(command.action, model_api::Action::Unload);
+        let command = view.navigate(KeyCode::Char('s').into()).unwrap();
+        assert_eq!(command.action, model_api::Action::Sleep);
+
+        let mut asleep = models[2].clone();
+        asleep.asleep = true;
+        view.snapshot.models = Some(vec![asleep]);
+        view.model_state
+            .sync(&view.snapshot.models.clone().unwrap());
+        let command = view.navigate(KeyCode::Enter.into()).unwrap();
+        assert_eq!(command.action, model_api::Action::Wake);
+
+        let mut parked = models[3].clone();
+        parked.parked_mib = Some(2048);
+        view.snapshot.models = Some(vec![parked]);
+        view.model_state
+            .sync(&view.snapshot.models.clone().unwrap());
+        let command = view.navigate(KeyCode::Enter.into()).unwrap();
+        assert_eq!(command.action, model_api::Action::Load);
+    }
+
+    #[test]
+    fn busy_and_loading_models_cannot_be_controlled() {
+        let mut view = View {
+            panel: Panel::Models,
+            ..Default::default()
+        };
+        let models = vec![live_model("a", "loaded"), live_model("b", "unloaded")];
+        view.snapshot.models = Some(models.clone());
+        view.snapshot.metrics = Some(
+            serde_json::from_str(
+                r#"{"engine":{"model":"a"},"live":{"state":"generating","queued":1,"slots":{"active":1}}}"#,
+            )
+            .unwrap(),
+        );
+        view.model_state.sync(&models);
+        assert!(view.navigate(KeyCode::Char('u').into()).is_none());
+        assert!(view.navigate(KeyCode::Char('s').into()).is_none());
+        assert!(view.navigate(KeyCode::Enter.into()).is_none());
+
+        view.snapshot.metrics = None;
+        view.snapshot.models = Some(vec![live_model("loading", "loading"), models[1].clone()]);
+        view.model_state
+            .sync(&view.snapshot.models.clone().unwrap());
+        view.model_state
+            .move_selection(&view.snapshot.models.clone().unwrap(), 1);
+        assert!(view.navigate(KeyCode::Enter.into()).is_none());
+
+        view.snapshot.models = Some(vec![models[1].clone()]);
+        view.snapshot.health = Some(crate::telemetry::Health {
+            status: "starting".into(),
+            ..Default::default()
+        });
+        view.model_state
+            .sync(&view.snapshot.models.clone().unwrap());
+        assert!(view.navigate(KeyCode::Enter.into()).is_none());
+    }
+
+    #[test]
+    fn accepted_commands_wait_for_status_confirmation_and_expire() {
+        let mut view = View {
+            panel: Panel::Models,
+            pending_model: Some(model_api::PendingCommand {
+                request_id: 1,
+                model_id: "a".into(),
+                action: model_api::Action::Unload,
+            }),
+            model_command_accepted: true,
+            model_command_started: Some(Instant::now()),
+            ..Default::default()
+        };
+        view.snapshot.models = Some(vec![live_model("a", "loaded")]);
+        view.confirm_model_command();
+        assert!(view.pending_model.is_some());
+        assert!(view.navigate(KeyCode::Enter.into()).is_none());
+        view.snapshot.models = Some(vec![live_model("a", "unloaded")]);
+        view.confirm_model_command();
+        assert!(view.pending_model.is_none());
+        assert!(!view.model_command_accepted);
+        assert!(
+            view.model_notice
+                .as_ref()
+                .is_some_and(|notice| { notice.message.contains("confirmed by Basalt") })
+        );
+
+        view.pending_model = Some(model_api::PendingCommand {
+            request_id: 2,
+            model_id: "a".into(),
+            action: model_api::Action::Sleep,
+        });
+        view.model_command_accepted = true;
+        view.model_command_started =
+            Some(Instant::now() - model_api::COMMAND_TIMEOUT - Duration::from_secs(1));
+        view.expire_model_command();
+        assert!(view.pending_model.is_none());
+        assert!(
+            view.model_notice
+                .as_ref()
+                .is_some_and(|notice| notice.error)
+        );
+    }
+
+    #[test]
+    fn dashboard_header_prefers_loading_and_never_invents_active_model() {
+        let mut snapshot = Snapshot {
+            models: Some(vec![
+                live_model("first", "unloaded"),
+                live_model("second", "loaded"),
+            ]),
+            metrics: Some(serde_json::from_str(r#"{"engine":{"model":"second"}}"#).unwrap()),
+            ..Default::default()
+        };
+        assert_eq!(dashboard_model(&snapshot), "second");
+
+        snapshot
+            .models
+            .as_mut()
+            .unwrap()
+            .push(live_model("third", "loading"));
+        assert_eq!(dashboard_model(&snapshot), "third");
+
+        snapshot.models = Some(vec![live_model("first", "unloaded")]);
+        snapshot.metrics = None;
+        assert_eq!(dashboard_model(&snapshot), "No model loaded");
+        snapshot.models = None;
+        snapshot.metrics = Some(serde_json::from_str(r#"{"engine":{"model":"second"}}"#).unwrap());
+        snapshot.health = Some(crate::telemetry::Health {
+            loaded: true,
+            ..Default::default()
+        });
+        assert_eq!(dashboard_model(&snapshot), "second");
+        snapshot.metrics = None;
+        snapshot.health = Some(crate::telemetry::Health::default());
+        assert_eq!(dashboard_model(&snapshot), "No model loaded");
+        snapshot.health = None;
+        assert_eq!(dashboard_model(&snapshot), "Model unavailable");
+    }
+
+    #[test]
+    fn models_panel_renders_live_rows_and_preserves_log_scroll() {
+        let mut view = View {
+            panel: Panel::Models,
+            ..Default::default()
+        };
+        view.snapshot.models = Some(vec![live_model("a", "loaded"), live_model("b", "unloaded")]);
+        view.snapshot.health = Some(crate::telemetry::Health {
+            loaded: true,
+            model: Some("a".into()),
+            ..Default::default()
+        });
+        let preview = preview();
+        let mut logs = Logs::default();
+        logs.push("example log".into());
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &preview, &mut view, &logs))
+            .unwrap();
+        let text = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        assert!(text.contains("Models (2)"), "{text}");
+        assert!(text.contains("Loaded"), "{text}");
+        assert!(text.contains("Unloaded"), "{text}");
+        assert!(text.contains("SELECTED MODEL"), "{text}");
+        assert!(!text.contains("First configured"), "{text}");
+
+        view.panel = Panel::Logs;
+        view.offset = 7;
+        view.navigate(KeyCode::Tab.into());
+        view.navigate(KeyCode::Tab.into());
+        assert!(view.panel == Panel::Models);
+        view.navigate(KeyCode::Tab.into());
+        assert!(view.panel == Panel::Logs);
+        assert_eq!(view.offset, 7);
+
+        let mut narrow = Terminal::new(ratatui::backend::TestBackend::new(40, 12)).unwrap();
+        view.panel = Panel::Models;
+        narrow
+            .draw(|frame| draw(frame, &preview, &mut view, &logs))
+            .unwrap();
+    }
+
     #[test]
     fn switching_preserves_paused_logs() {
         let mut view = View::default();
@@ -639,44 +1331,227 @@ mod tests {
         assert_eq!(view.offset, 0);
     }
 
+    fn render_rows(
+        terminal: &mut Terminal<ratatui::backend::TestBackend>,
+        preview: &ConfigPreview,
+        view: &mut View,
+        logs: &Logs,
+    ) -> Vec<String> {
+        terminal
+            .draw(|frame| draw(frame, preview, view, logs))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let width = buffer.area.width;
+        let height = buffer.area.height;
+        (0..height)
+            .map(|y| {
+                (0..width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+                    .trim_end()
+                    .to_owned()
+            })
+            .collect()
+    }
+
+    fn positions(rows: &[String], anchors: &[&str]) -> Vec<Option<(usize, usize)>> {
+        anchors
+            .iter()
+            .map(|anchor| {
+                rows.iter().enumerate().find_map(|(y, row)| {
+                    row.find(anchor)
+                        .map(|byte| (y, row[..byte].chars().count()))
+                })
+            })
+            .collect()
+    }
+
     #[test]
-    fn framed_dashboard_completes_bar_before_next_health_sample() {
-        let mut t = Terminal::new(ratatui::backend::TestBackend::new(168, 50)).unwrap();
-        let preview = ConfigPreview {
-            path: "test.json".into(),
-            host: None,
-            port: None,
-            models: vec![],
-        };
-        let mut view = View::default();
-        view.snapshot.health = Some(crate::telemetry::Health {
-            loading: true,
-            percent: Some(64.),
-            ..Default::default()
-        });
+    fn layout_stays_stable_across_tabs_states_and_metrics_outages() {
+        let preview = preview();
         let mut logs = Logs::default();
         logs.push("[server] ready http://localhost".into());
-        logs.push("[server] loading model weights [==> ] 30.1/47.2 GiB".into());
-        for (line, pct) in [
-            ("[server] placed   ram", "64%"),
-            ("[server] loaded   47.2GiB", "100%"),
-        ] {
-            logs.push(line.into());
-            t.draw(|f| draw(f, &preview, &mut view, &logs)).unwrap();
-            let text = t
-                .backend()
-                .buffer()
-                .content()
+        let mut view = View {
+            panel: Panel::Logs,
+            ..Default::default()
+        };
+        view.snapshot.health = Some(crate::telemetry::Health {
+            loaded: true,
+            model: Some("Inkling 2 Mini".into()),
+            ..Default::default()
+        });
+        view.snapshot.models = Some(vec![
+            live_model("Qwen 3.8 FN", "unloaded"),
+            live_model("Muse-Glimmer-1.5-30B-NVFP4-long-name", "unloaded"),
+            live_model("Inkling 2 Mini", "loaded"),
+        ]);
+        view.snapshot.metrics = Some(
+            serde_json::from_str(
+                r#"{
+                    "engine":{"model":"Inkling 2 Mini"},
+                    "live":{"state":"idle","slots":{"active":0}},
+                    "hardware":{"gpus":[
+                        {"util":0,"temp":31,"power":12,"power_limit":475,
+                         "mem_used":1073741824,"mem_total":2147483648},
+                        {"util":50,"temp":40,"power":100,"power_limit":300,
+                         "mem_used":2147483648,"mem_total":4294967296}
+                    ]},
+                    "history":{},
+                    "totals":{"requests":0}
+                }"#,
+            )
+            .unwrap(),
+        );
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(168, 50)).unwrap();
+        let anchors = [
+            "DECODE",
+            "PREFILL",
+            "REQUESTS",
+            "GPU 0",
+            "GPU 1",
+            " Logs ",
+            " Stats ",
+            " Models (3) ",
+            "Ctrl+C",
+        ];
+        let mut baseline = None;
+        for panel in [Panel::Logs, Panel::Stats, Panel::Models] {
+            view.panel = panel;
+            let rows = render_rows(&mut terminal, &preview, &mut view, &logs);
+            let current = positions(&rows, &anchors);
+            assert!(
+                current.iter().all(Option::is_some),
+                "missing anchors for {panel:?}: {current:?}\n{}",
+                rows.join("\n")
+            );
+            let tab_y = rows
                 .iter()
-                .map(|c| c.symbol())
-                .collect::<String>();
-            assert!(text.contains('╭') && text.contains('╯'));
-            assert!(text.contains(pct) && !text.contains("30.1/47.2"));
-            if pct == "100%" {
-                assert!(!text.contains("64%"));
-                assert!(text.contains("━".repeat(100).as_str()));
+                .position(|row| row.contains(" Models (3) "))
+                .unwrap();
+            match panel {
+                Panel::Logs => {
+                    let aligned = positions(&rows, &["DECODE", "[server]"]);
+                    assert!(aligned.iter().all(Option::is_some), "{aligned:?}");
+                    assert_eq!(aligned[0].unwrap().1, aligned[1].unwrap().1);
+                    let content_y = rows
+                        .iter()
+                        .position(|row| row.contains("[server]"))
+                        .unwrap();
+                    assert_eq!(content_y, tab_y + 2, "missing blank row above logs");
+                }
+                Panel::Stats => {
+                    let left = positions(&rows, &["DECODE", "TOKENS PER REQUEST"]);
+                    assert!(left.iter().all(Option::is_some), "{left:?}");
+                    assert_eq!(left[0].unwrap().1, left[1].unwrap().1);
+                    let right = positions(&rows, &["PREFILL", "GPU 0", "LAST REQUEST"]);
+                    assert!(right.iter().all(Option::is_some), "{right:?}");
+                    assert_eq!(right[0].unwrap().1, right[1].unwrap().1);
+                    assert_eq!(right[0].unwrap().1, right[2].unwrap().1);
+                    let content_y = rows
+                        .iter()
+                        .position(|row| row.contains("TOKENS PER REQUEST"))
+                        .unwrap();
+                    assert_eq!(content_y, tab_y + 2, "missing blank row above stats");
+                }
+                Panel::Models => {
+                    let left = positions(&rows, &["DECODE", "MODELS"]);
+                    assert!(left.iter().all(Option::is_some), "{left:?}");
+                    assert_eq!(left[0].unwrap().1, left[1].unwrap().1);
+                    let right = positions(&rows, &["PREFILL", "GPU 0", "SELECTED MODEL"]);
+                    assert!(right.iter().all(Option::is_some), "{right:?}");
+                    assert_eq!(right[0].unwrap().1, right[1].unwrap().1);
+                    assert_eq!(right[0].unwrap().1, right[2].unwrap().1);
+                    let content_y = rows
+                        .iter()
+                        .position(|row| row.contains("MODELS") && row.contains("SELECTED"))
+                        .unwrap();
+                    assert_eq!(content_y, tab_y + 2, "missing blank row above models");
+                }
+            }
+            if let Some(expected) = &baseline {
+                assert_eq!(expected, &current, "layout changed for {panel:?}");
+            } else {
+                baseline = Some(current);
             }
         }
+
+        // Loading, ready, asleep and telemetry outages must not move the fixed boxes.
+        let stable_anchors = [
+            "DECODE",
+            "PREFILL",
+            "GPU 0",
+            "GPU 1",
+            " Logs ",
+            " Stats ",
+            " Models (3) ",
+            "Ctrl+C",
+        ];
+        let baseline = positions(
+            &render_rows(&mut terminal, &preview, &mut view, &logs),
+            &stable_anchors,
+        );
+        view.panel = Panel::Models;
+        view.snapshot.models.as_mut().unwrap()[2].status.value = "loading".into();
+        view.snapshot.health = Some(crate::telemetry::Health {
+            loading: true,
+            percent: Some(30.),
+            model: Some("Inkling 2 Mini".into()),
+            ..Default::default()
+        });
+        logs.push("[server] loading model weights [==> ] 30.1/47.2 GiB".into());
+        let loading_rows = render_rows(&mut terminal, &preview, &mut view, &logs);
+        assert!(loading_rows.join("\n").contains("Loading 30%"));
+        assert_eq!(
+            positions(&loading_rows, &stable_anchors),
+            baseline,
+            "layout changed while loading"
+        );
+
+        view.snapshot.models.as_mut().unwrap()[2].status.value = "loaded".into();
+        view.snapshot.models.as_mut().unwrap()[2].asleep = false;
+        view.snapshot.health = Some(crate::telemetry::Health {
+            loaded: true,
+            model: Some("Inkling 2 Mini".into()),
+            ..Default::default()
+        });
+        logs.push("[server] loaded   47.2GiB 1.0s".into());
+        let loaded_rows = render_rows(&mut terminal, &preview, &mut view, &logs);
+        assert_eq!(
+            positions(&loaded_rows, &stable_anchors),
+            baseline,
+            "layout changed when loaded"
+        );
+
+        view.snapshot.models.as_mut().unwrap()[2].asleep = true;
+        let asleep_rows = render_rows(&mut terminal, &preview, &mut view, &logs);
+        assert_eq!(
+            positions(&asleep_rows, &stable_anchors),
+            baseline,
+            "layout changed when asleep"
+        );
+
+        view.snapshot.models.as_mut().unwrap()[2].status.value = "unloaded".into();
+        view.snapshot.models.as_mut().unwrap()[2].asleep = false;
+        view.snapshot.health = Some(crate::telemetry::Health {
+            loaded: false,
+            ..Default::default()
+        });
+        let unloaded_rows = render_rows(&mut terminal, &preview, &mut view, &logs);
+        assert_eq!(
+            positions(&unloaded_rows, &stable_anchors),
+            baseline,
+            "layout changed when unloaded"
+        );
+
+        view.snapshot.metrics = None;
+        let outage_rows = render_rows(&mut terminal, &preview, &mut view, &logs);
+        assert!(outage_rows.join("\n").contains("Metrics unavailable"));
+        assert_eq!(
+            positions(&outage_rows, &stable_anchors),
+            baseline,
+            "layout changed during telemetry outage\n{}",
+            outage_rows.join("\n")
+        );
     }
 
     #[test]

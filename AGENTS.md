@@ -54,9 +54,11 @@ dependencies. Introduce modules as their responsibilities become necessary.
 | `launcher` | Spawn, supervise, stop and reap the server |
 | `integration::rex` | Emit titles and status reports in the current terminal |
 | `telemetry` | Read Basalt HTTP responses into typed snapshots |
+| `models` | Model state, authenticated control requests and background command serialization |
 | `logs` | Collect both output streams and classify log records |
 | `app` | Own state and process input, lifecycle, log and telemetry events |
 | `tui` | Render screens and reusable widgets from application state |
+| `tui::models` | Model list, selection, details and state-dependent command hints |
 | `platform` | Isolate necessary OS-specific operations |
 
 Keep rendering free of network and process operations. Run supervision and
@@ -68,7 +70,9 @@ streams while scrolling or waiting for HTTP. Avoid speculative abstractions.
 The picker launches a supervised Basalt session in the same terminal. The
 dashboard shows server logs, health and metrics. Ctrl+C requests shutdown,
 a second Ctrl+C forces it, and Enter returns to the picker after exit.
-Tab or L switches between Logs and Stats without losing scroll position.
+Tab or Shift+Tab cycles Logs, Stats and Models; L returns to Logs from Models
+and retains the Logs/Stats toggle elsewhere. Selection, scroll positions and
+log collection survive panel changes.
 Decode and prefill use the web console's live rates
 and label previous request values when idle. Direct CLI launches (`bexe run`),
 noninteractive plain output and status-only Rex integration (OSC 2 titles and
@@ -136,6 +140,7 @@ character while searching. Respect `NO_COLOR` for verdict colors.
 | GPU and VRAM | Per-device utilization and used/total memory from `/metrics` |
 | Logs | Colorized server stdout and stderr with bounded scrollback |
 | Stats | Recent request token counts, last request, best rates and totals from `/metrics` |
+| Models | Every model from `/v1/models`, live state, context, requests, errors and session-only controls |
 
 Use the effective API listener. Distinguish HTTP availability from model
 readiness using the health payload. Handle startup 503 responses, lazy loading,
@@ -144,6 +149,29 @@ visible while metrics are unavailable. Adapt the layout to terminal size.
 
 Follow Basalt's explicit severity markers and server labels. Respect NO_COLOR.
 Support arrow scrolling, End to resume following and Ctrl+C to stop.
+
+### Model controls
+
+The Models tab is available for one or many configured models. The top boxes
+(stats, graphs, requests, GPU and tabs) keep fixed positions across tabs and
+states; only the content under the tab bar changes. Wide terminals use the same 50/50 horizontal split as the top panels,
+narrow ones a compact vertical split. All tab contents start below a blank row
+with symmetric one-character side margins; Stats uses the same 50/50 split. Arrows change
+selection by server ID without HTTP requests. Enter loads an unloaded or
+RAM-parked model, wakes an asleep model, and restores a permitted failed model;
+U unloads and S sleeps only when the current state and request counters allow
+it. Every request names the model ID explicitly and uses the API key already
+used for telemetry. Loading or initialization and pending commands block other
+model commands. Sleep and Unload are disabled for running or queued requests.
+`parked_mib` distinguishes RAM-parked models from asleep models.
+
+Telemetry polls authenticated `GET /v1/models` alongside health and metrics and
+uses live metrics as the current-model fallback when per-model counters are
+absent. Control requests run on a separate background worker with a dedicated
+loading timeout; they are never retried automatically and are stopped without
+waiting for an in-flight request during shutdown. Bexe does not edit
+configurations, impose a default model on other clients, or make allocation
+decisions itself.
 
 ## Later milestones
 

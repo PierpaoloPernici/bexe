@@ -14,6 +14,7 @@ Browse configurations, preview model settings, launch inference servers and moni
 - Live prefill and decode throughput
 - GPU and VRAM monitoring
 - Real-time server logs and request statistics
+- Live model loading, sleep, wake and unload controls
 - Graceful server shutdown
 - Script-friendly CLI
 - Optional Rex integration
@@ -76,7 +77,7 @@ directory, then `config_dir`, then `basalt_root`. Absolute paths work directly.
 
 ## Dashboard and controls
 
-During a session, the dashboard renders loading progress and active model status from `/health`, live decode and prefill rates (labeling previous request values when idle), active/queued/total requests, per-device GPU and VRAM meters reported by `/metrics`, bounded colorized server logs, and a **Stats** panel with recent request counts, best rates, and totals. Bexe respects `NO_COLOR`.
+During a session, the dashboard renders loading progress and active model status from `/health`, live decode and prefill rates (labeling previous request values when idle), active/queued/total requests, per-device GPU and VRAM meters reported by `/metrics`, bounded colorized server logs, and a **Stats** panel with recent request counts, best rates, and totals. The **Models** panel lists every model reported by `/v1/models`, including single-model configurations, and shows live state, context, requests and loading errors. The top graphs, request summary, GPU panel and tab bar stay fixed across all tabs. Tab contents keep a blank row under the tab bar and symmetric one-character side margins; Stats uses the same 50/50 horizontal split as Decode/Prefill and the GPU panel, and Models uses the same split on wide terminals (compact vertical layout on narrow ones). Success confirmations expire, while errors stay available. Bexe respects `NO_COLOR`.
 
 Bexe reads hardware data only from Basalt. Missing readings stay unavailable.
 
@@ -105,11 +106,36 @@ using the configured `basalt_exe` and `python`. The verdict appears in the previ
 
 | Key | Action |
 | --- | --- |
-| `Tab` / `Shift+Tab` / `L` | Switch between **Logs** and **Stats** without losing scroll position |
-| `↑` / `↓` / `PgUp` / `PgDn` | Scroll logs |
+| `Tab` / `Shift+Tab` | Cycle **Logs → Stats → Models → Logs**, in either direction |
+| `M` | Open **Models** directly |
+| `L` | Return to **Logs** from Models; toggles Logs and Stats elsewhere |
+| `↑` / `↓` | Scroll logs, or select a model in Models without contacting the server |
+| `PgUp` / `PgDn` | Scroll logs or the selected model's details |
 | `End` | Resume following live logs |
-| `Ctrl+C` | Request shutdown (press a second time to force stop) |
+| `Enter` | Load, wake or restore the selected model in Models |
+| `U` / `S` | Unload or sleep the selected model when its state permits |
+| `Ctrl+C` | Request shutdown of the whole server (press a second time to force stop) |
 | `Enter` / `Esc` / `q` | Return to the picker (or exit after `bexe run`) once stopped |
+
+Models are controlled only for the current session; Bexe does not rewrite the
+configuration or choose a default model for other clients. Every command names
+the selected server ID explicitly:
+
+| Action | Basalt endpoint |
+| --- | --- |
+| Load / restore a parked model | `POST /v1/load` |
+| Unload | `POST /v1/unload` |
+| Sleep | `POST /sleep` |
+| Wake | `POST /wake` |
+
+The request body is `{"model": "MODEL_ID"}`. Sleep and Unload are disabled
+while the selected model has running or queued requests. Loading, initialization
+and pending commands block other model commands, as in Basalt's web console.
+`parked_mib` identifies models parked in RAM. Commands run in the background
+with authentication from `api_key_file`; loading has a separate 30-minute
+timeout, while telemetry retains its 750 ms timeout. Outcomes are confirmed by
+subsequent Basalt status responses, not by changing the configuration or
+assuming a local allocation decision.
 
 ## Configuration
 
@@ -128,7 +154,7 @@ Relative `basalt_root` paths start at the TOML file's directory (default
 | `default_config` | Accepted but currently has no effect on selection or launch |
 | `config_dir` | Directory scanned for Basalt configuration files |
 | `config_pattern` | Glob pattern for configuration discovery (`totals` files are excluded) |
-| `api_key_file` | Path passed to `--api-key-file` and read for authenticated `/metrics` requests |
+| `api_key_file` | Path passed to `--api-key-file` and read for authenticated telemetry and model-control requests |
 | `python` | Optional override passed as `--python` to Basalt |
 | `rex` | Rex status reporting mode: `auto` (default), `always`, or `never` |
 

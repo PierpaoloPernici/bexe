@@ -1,3 +1,4 @@
+use crate::models::{Model, ModelActivity, ModelRun, api_url, read_api_key};
 use reqwest::blocking::Client;
 use serde::Deserialize;
 use std::{path::PathBuf, sync::mpsc, thread, time::Duration};
@@ -16,6 +17,7 @@ pub struct Health {
 #[serde(default)]
 pub struct Metrics {
     pub live: Live,
+    pub engine: Engine,
     pub requests: Vec<Request>,
     pub history: History,
     pub totals: Totals,
@@ -27,10 +29,17 @@ pub struct Metrics {
 #[serde(default)]
 pub struct Live {
     pub state: Option<String>,
+    pub models: Vec<ModelRun>,
     pub tok_s: Option<f64>,
     pub prefill_tok_s_mean: Option<f64>,
     pub queued: Option<u64>,
     pub slots: Option<Slots>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+pub struct Engine {
+    pub model: Option<String>,
 }
 
 #[derive(Default, Deserialize)]
@@ -157,7 +166,39 @@ pub struct Gpu {
 pub struct Snapshot {
     pub health: Option<Health>,
     pub metrics: Option<Metrics>,
+    pub models: Option<Vec<Model>>,
     pub unauthorized: bool,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct ModelsResponse {
+    data: Option<Vec<Model>>,
+    models: Option<Vec<Model>>,
+}
+
+impl ModelsResponse {
+    fn into_models(self) -> Vec<Model> {
+        self.data
+            .filter(|models| !models.is_empty())
+            .or(self.models)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|model| !model.id.is_empty())
+            .collect()
+    }
+}
+
+impl ModelActivity {
+    pub fn from_metrics(metrics: &Metrics) -> Self {
+        Self {
+            engine_model: metrics.engine.model.clone(),
+            state: metrics.live.state.clone(),
+            queued: metrics.live.queued,
+            running: metrics.live.slots.as_ref().and_then(|slots| slots.active),
+            runs: metrics.live.models.clone(),
+        }
+    }
 }
 
 impl Snapshot {
@@ -196,9 +237,22 @@ fn sample(client: &Client, url: &str, key: &str) -> Snapshot {
         return snapshot;
     }
     if let Ok(response) = client.get(format!("{url}/metrics")).bearer_auth(key).send() {
-        snapshot.unauthorized = matches!(response.status().as_u16(), 401 | 403);
+        snapshot.unauthorized |= matches!(response.status().as_u16(), 401 | 403);
         if response.status().is_success() {
             snapshot.metrics = response.json().ok()
+        }
+    }
+    if let Ok(response) = client
+        .get(format!("{url}/v1/models"))
+        .bearer_auth(key)
+        .send()
+    {
+        snapshot.unauthorized |= matches!(response.status().as_u16(), 401 | 403);
+        if response.status().is_success() {
+            snapshot.models = response
+                .json::<ModelsResponse>()
+                .ok()
+                .map(ModelsResponse::into_models);
         }
     }
     snapshot
@@ -212,14 +266,8 @@ pub struct Monitor {
 
 impl Monitor {
     pub fn start(host: Option<&str>, port: u16, key_file: PathBuf) -> Self {
-        let host = match host.unwrap_or_default() {
-            "" | "0.0.0.0" | "localhost" => "127.0.0.1",
-            "::" => "::1",
-            value => value,
-        };
-        let address = host
-            .parse::<std::net::IpAddr>()
-            .map(|ip| std::net::SocketAddr::new(ip, port));
+        let url = api_url(host, port);
+        let key = read_api_key(&key_file);
         let (send, samples) = mpsc::sync_channel(1);
         let (stop, shutdown) = mpsc::channel();
         let worker = thread::spawn(move || {
@@ -231,17 +279,9 @@ impl Monitor {
             else {
                 return;
             };
-            let key = std::fs::read_to_string(key_file).unwrap_or_default();
-            let key = key
-                .trim_start_matches('\u{feff}')
-                .lines()
-                .next()
-                .unwrap_or("")
-                .trim();
-            let Ok(address) = address else { return };
-            let url = format!("http://{address}");
+            let Some(url) = url else { return };
             loop {
-                let _ = send.try_send(sample(&client, &url, key));
+                let _ = send.try_send(sample(&client, &url, &key));
                 if shutdown.recv_timeout(Duration::from_secs(1)).is_ok() {
                     break;
                 }
@@ -333,5 +373,117 @@ mod tests {
         assert_eq!(m.totals.decode_ms, Some(90.5));
         assert_eq!(m.totals.reused, None);
         assert_eq!(Metrics::default().recent_prefill(), None);
+    }
+
+    use std::{
+        io::{Read, Write},
+        net::TcpListener,
+        sync::mpsc::Receiver,
+    };
+
+    fn reply(status: u16, body: &str) -> String {
+        format!(
+            "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    fn sequence(replies: Vec<String>) -> (String, Receiver<Vec<String>>, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (send, receive) = mpsc::channel();
+        let handle = thread::spawn(move || {
+            let mut requests = Vec::new();
+            for reply in replies {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut bytes = Vec::new();
+                let mut buffer = [0; 1024];
+                while !bytes.windows(4).any(|window| window == b"\r\n\r\n") {
+                    let read = stream.read(&mut buffer).unwrap();
+                    if read == 0 {
+                        break;
+                    }
+                    bytes.extend_from_slice(&buffer[..read]);
+                }
+                requests.push(String::from_utf8_lossy(&bytes).into_owned());
+                let _ = stream.write_all(reply.as_bytes());
+            }
+            let _ = send.send(requests);
+        });
+        (url, receive, handle)
+    }
+
+    #[test]
+    fn sample_reads_models_and_live_activity_with_authentication() {
+        let (url, requests, handle) = sequence(vec![
+            reply(200, r#"{"status":"ok","loaded":true,"model":"a"}"#),
+            reply(
+                200,
+                r#"{"engine":{"model":"a"},"live":{"state":"generating","queued":1,"slots":{"active":1},"models":[{"model":"a","state":"generating"}]}}"#,
+            ),
+            reply(
+                200,
+                r#"{"data":[{"id":"a","status":{"value":"loaded"},"context_length":8192,"running":1,"queued":1}]}"#,
+            ),
+        ]);
+        let client = Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_millis(750))
+            .build()
+            .unwrap();
+        let snapshot = sample(&client, &url, "secret");
+        let models = snapshot.models.as_ref().unwrap();
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].id, "a");
+        assert_eq!(models[0].context(), Some(8192));
+        let activity = ModelActivity::from_metrics(snapshot.metrics.as_ref().unwrap());
+        assert_eq!(activity.engine_model.as_deref(), Some("a"));
+        assert_eq!(activity.running, Some(1));
+        assert!(!snapshot.unauthorized);
+        let requests = requests.recv().unwrap();
+        assert!(requests[0].starts_with("GET /health "));
+        assert!(requests[1].starts_with("GET /metrics "));
+        assert!(requests[2].starts_with("GET /v1/models "));
+        for request in &requests[1..] {
+            assert!(
+                request
+                    .lines()
+                    .any(|line| line.eq_ignore_ascii_case("authorization: Bearer secret"))
+            );
+        }
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn models_response_accepts_basalt_data_and_models_fields() {
+        let response: ModelsResponse = serde_json::from_str(
+            r#"{"object":"list","data":[{"id":"a","status":{"value":"unloaded"}}],"models":[{"id":"a","status":{"value":"unloaded"}}]}"#,
+        )
+        .unwrap();
+        let models = response.into_models();
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].id, "a");
+
+        let fallback: ModelsResponse =
+            serde_json::from_str(r#"{"models":[{"id":"b","status":{"value":"unloaded"}}]}"#)
+                .unwrap();
+        let models = fallback.into_models();
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].id, "b");
+    }
+
+    #[test]
+    fn sample_marks_models_authorization_failure() {
+        let (url, requests, handle) = sequence(vec![
+            reply(200, r#"{"status":"ok","loaded":true}"#),
+            reply(200, "{}"),
+            reply(401, r#"{"error":{"message":"missing or wrong API key"}}"#),
+        ]);
+        let client = Client::builder().no_proxy().build().unwrap();
+        let snapshot = sample(&client, &url, "wrong");
+        assert!(snapshot.unauthorized);
+        assert!(snapshot.models.is_none());
+        let _ = requests.recv().unwrap();
+        handle.join().unwrap();
     }
 }

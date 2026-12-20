@@ -1,5 +1,6 @@
 //! Ratatui rendering and the interactive picker event loop.
 mod contours;
+mod models;
 mod session;
 mod speeds;
 mod stats;
@@ -250,6 +251,18 @@ impl Drop for TerminalSession {
     fn drop(&mut self) {
         let _ = disable_raw_mode();
         let _ = execute!(io::stdout(), LeaveAlternateScreen, Show);
+    }
+}
+
+pub(super) fn horizontal_margin(area: ratatui::layout::Rect) -> ratatui::layout::Rect {
+    if area.width > 2 {
+        ratatui::layout::Rect {
+            x: area.x + 1,
+            width: area.width - 2,
+            ..area
+        }
+    } else {
+        area
     }
 }
 

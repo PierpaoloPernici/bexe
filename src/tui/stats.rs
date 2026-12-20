@@ -18,25 +18,30 @@ pub(super) fn draw(
     muted: Style,
 ) {
     let Some(m) = metrics else {
-        frame.render_widget(Line::styled("Stats unavailable", muted), area);
+        frame.render_widget(
+            Line::styled("Stats unavailable", muted),
+            horizontal_margin(area),
+        );
         return;
     };
     let (last, totals) = if area.width >= 98 && area.height >= 6 {
-        let [chart, last, totals] = Layout::horizontal([
-            Constraint::Fill(4),
-            Constraint::Fill(3),
-            Constraint::Fill(3),
-        ])
-        .spacing(3)
-        .areas(area);
+        let [left_half, right_half] =
+            Layout::horizontal([Constraint::Percentage(50), Constraint::Min(0)]).areas(area);
+        let chart = horizontal_margin(left_half);
+        let right = horizontal_margin(right_half);
+        let [last, totals] = Layout::horizontal([Constraint::Fill(1); 2])
+            .spacing(3)
+            .areas::<2>(right);
         bars(frame, chart, &m.requests, accent, muted);
         (last, totals)
     } else if area.width >= 48 {
+        let area = horizontal_margin(area);
         Layout::horizontal([Constraint::Fill(1); 2])
             .spacing(2)
             .areas::<2>(area)
             .into()
     } else {
+        let area = horizontal_margin(area);
         Layout::vertical([Constraint::Length(8), Constraint::Min(0)])
             .areas::<2>(area)
             .into()
@@ -53,7 +58,7 @@ pub(super) fn draw(
     let prefill = m.best.prefill.as_ref().and_then(|b| b.tok_s);
     let best = prefill.or_else(|| m.recent_prefill());
     let mut column = |area: Rect, title: &str, rows: &[(&str, Option<String>)]| {
-        let mut lines = vec![Line::styled(title, accent)];
+        let mut lines = vec![Line::styled(title, accent), Line::default()];
         for (label, value) in rows {
             let value = value.as_deref().unwrap_or("—");
             let space = (area.width as usize).saturating_sub(label.len() + value.chars().count());
@@ -120,10 +125,12 @@ fn bars(frame: &mut Frame, area: Rect, requests: &[Request], accent: Style, mute
             format!("TOKENS PER REQUEST   Last {}", samples.len()),
             accent,
         ),
+        Line::default(),
         Line::from(vec![
             Span::styled("▒ Prompt read   ", muted),
             Span::styled("█ Generated", accent),
         ]),
+        Line::default(),
     ];
     if samples.is_empty() {
         lines.push(Line::styled("No requests yet", muted));
@@ -135,7 +142,7 @@ fn bars(frame: &mut Frame, area: Rect, requests: &[Request], accent: Style, mute
             .max()
             .unwrap_or(0);
         let peak = max_tokens.max(1);
-        let height = area.height - 3;
+        let height = area.height.saturating_sub(5);
         let width = area.width as usize;
         for y in (1..=height).rev() {
             let mut line = Line::default();
@@ -166,7 +173,7 @@ fn bars(frame: &mut Frame, area: Rect, requests: &[Request], accent: Style, mute
                 } else {
                     String::new()
                 },
-                w = width - 12
+                w = width.saturating_sub(12)
             ),
             muted,
         ));
@@ -200,7 +207,32 @@ mod tests {
             .draw(|f| draw(f, f.area(), Some(&m), Style::default(), Style::default()))
             .unwrap();
         let b = terminal.backend().buffer();
-        assert_eq!(b[(0, 3)].symbol(), "▒");
-        assert_eq!(b[(25, 3)].symbol(), "█");
+        let rows = (0..12)
+            .map(|y| (0..120).map(|x| b[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>();
+        let chart = |row: &str| row.chars().take(60).collect::<String>();
+        let row1 = chart(&rows[1]);
+        assert!(
+            rows[1].trim().is_empty(),
+            "missing gap under all stats titles: {row1:?}"
+        );
+        let row3 = chart(&rows[3]);
+        assert!(row3.trim().is_empty(), "missing gap above bars: {row3:?}");
+        let row = rows
+            .iter()
+            .skip(4)
+            .map(|row| chart(row))
+            .find(|row| row.contains('▒') && row.contains('█'))
+            .unwrap_or_else(|| panic!("missing bars: {rows:#?}"));
+        let oldest = row
+            .chars()
+            .position(|symbol| symbol == '▒')
+            .unwrap_or_else(|| panic!("missing prompt bar: {row:?}"));
+        let newest = row
+            .chars()
+            .position(|symbol| symbol == '█')
+            .unwrap_or_else(|| panic!("missing generated bar: {row:?}"));
+        assert_eq!(oldest, 1, "{row:?}");
+        assert!(oldest < newest, "{row:?}");
     }
 }
