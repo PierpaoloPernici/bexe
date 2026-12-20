@@ -4,7 +4,7 @@
 
 <p align="center">Pick. Launch. Monitor.</p>
 
-<p align="center"><img src="assets/bexe-preview.gif" alt="Bexe preview" width="50%"></p>
+<p align="center"><img src="assets/bexe-preview.gif" alt="Bexe monitoring live Qwen4 35B inference across Stats, Hardware and Models" width="100%"></p>
 
 Bexe is a lightweight terminal UI written in Rust for launching and monitoring [Basalt](https://github.com/jesdga95/basalt) inference servers.
 
@@ -193,6 +193,12 @@ cargo test
 ```
 
 **Coding agents:** read [AGENTS.md](AGENTS.md) before changing Bexe. It documents project boundaries, the hardware telemetry policy, architecture, and verification rules.
+
+### Release preview
+
+Before tagging a release, run `python3 demo/record.py` on the inference machine
+to refresh [the README animation](assets/bexe-preview.gif) with live Qwen4 35B
+metrics. See [the VHS recording guide](demo/README.md) for prerequisites.
 
 ## License
 
