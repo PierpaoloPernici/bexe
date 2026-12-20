@@ -148,7 +148,9 @@ timeouts and authentication failures without stopping the server. Keep logs
 visible while metrics are unavailable. Adapt the layout to terminal size.
 
 Follow Basalt's explicit severity markers and server labels. Respect NO_COLOR.
-Support arrow scrolling, End to resume following and Ctrl+C to stop.
+Logs shows a scrollbar and position indicator based on wrapped rows.
+Support arrow scrolling, Home for the oldest retained line, End to resume
+following and Ctrl+C to stop.
 
 ### Model controls
 

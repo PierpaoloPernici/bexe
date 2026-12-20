@@ -111,11 +111,17 @@ using the configured `basalt_exe` and `python`. The verdict appears in the previ
 | `L` | Return to **Logs** from Models; toggles Logs and Stats elsewhere |
 | `↑` / `↓` | Scroll logs, or select a model in Models without contacting the server |
 | `PgUp` / `PgDn` | Scroll logs or the selected model's details |
+| `Home` | Jump to the oldest retained log line |
 | `End` | Resume following live logs |
 | `Enter` | Load, wake or restore the selected model in Models |
 | `U` / `S` | Unload or sleep the selected model when its state permits |
 | `Ctrl+C` | Request shutdown of the whole server (press a second time to force stop) |
 | `Enter` / `Esc` / `q` | Return to the picker (or exit after `bexe run`) once stopped |
+
+In **Logs**, the scrollbar on the right tracks the visible rows, including
+wrapped lines. The tab bar shows `↑ TOP` at the oldest retained line, a
+percentage while browsing, `● LIVE` when following new output and `↓ END`
+at the bottom after the server exits.
 
 Models are controlled only for the current session; Bexe does not rewrite the
 configuration or choose a default model for other clients. Every command names

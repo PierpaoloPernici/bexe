@@ -30,7 +30,7 @@ struct View {
     status: Option<String>,
     offset: usize,
     panel: Panel,
-    count: usize,
+    log_rows: LogRows,
     stopping: bool,
     generation: usize,
     completed_at: Option<Instant>,
@@ -54,7 +54,7 @@ impl Default for View {
             status: None,
             offset: 0,
             panel: Panel::default(),
-            count: 0,
+            log_rows: LogRows::default(),
             stopping: false,
             generation: 0,
             completed_at: None,
@@ -374,7 +374,7 @@ impl View {
             _ if self.panel == Panel::Models => self.navigate_models(key),
             _ if self.panel == Panel::Stats => None,
             KeyCode::Up if press || key.kind == KeyEventKind::Repeat => {
-                self.offset += 1;
+                self.offset = self.offset.saturating_add(1);
                 None
             }
             KeyCode::Down if press || key.kind == KeyEventKind::Repeat => {
@@ -382,11 +382,15 @@ impl View {
                 None
             }
             KeyCode::PageUp if press || key.kind == KeyEventKind::Repeat => {
-                self.offset += 10;
+                self.offset = self.offset.saturating_add(10);
                 None
             }
             KeyCode::PageDown if press || key.kind == KeyEventKind::Repeat => {
                 self.offset = self.offset.saturating_sub(10);
+                None
+            }
+            KeyCode::Home if press => {
+                self.offset = usize::MAX;
                 None
             }
             KeyCode::End if press => {
@@ -823,13 +827,13 @@ fn draw(frame: &mut Frame, preview: &ConfigPreview, view: &mut View, logs: &Logs
             tab(Panel::Models),
         ));
     }
-    if view.panel == Panel::Logs && view.offset > 0 {
-        tabs.push(Span::styled(" paused ", muted));
-    }
+    let tabs = Line::from(tabs);
+    let label_room = usize::from(body.width).saturating_sub(tabs.width());
+    let tab_area = body;
     let block = Block::default()
         .borders(Borders::TOP)
         .border_style(tint(Color::Rgb(56, 67, 78)))
-        .title(Line::from(tabs));
+        .title(tabs);
     let content = block.inner(body);
     frame.render_widget(block, body);
     // Leave one blank row under the tab bar in every tab, then keep symmetric
@@ -875,26 +879,58 @@ fn draw(frame: &mut Frame, preview: &ConfigPreview, view: &mut View, logs: &Logs
     } else {
         let log_area = horizontal_margin(body);
         let height = log_area.height as usize;
-        if view.offset > 0 {
-            let added = logs.count.saturating_sub(view.count);
-            view.offset += logs
-                .lines
-                .iter()
-                .rev()
-                .take(added)
-                .map(|s| wrap(s, log_area.width).len())
-                .sum::<usize>();
+        let max_offset = view.log_rows.update(logs, log_area, &mut view.offset);
+        let position = max_offset - view.offset;
+        let (label, style) = if view.offset == 0 {
+            if view.status.is_some() {
+                ("↓ END".to_owned(), muted)
+            } else {
+                ("● LIVE".to_owned(), tint(Color::Rgb(163, 184, 75)))
+            }
+        } else if position == 0 {
+            ("↑ TOP".to_owned(), accent)
+        } else {
+            let percent = (position * 100 / max_offset).clamp(1, 99);
+            (format!("{percent}%"), accent)
+        };
+        if tab_area.height > 0 && label_room >= label.chars().count() + 2 {
+            frame.render_widget(
+                Line::styled(format!(" {label} "), style).right_aligned(),
+                Rect {
+                    height: 1,
+                    ..tab_area
+                },
+            );
         }
-        view.count = logs.count;
+        if max_offset > 0 && height > 0 && log_area.right() < body.right() {
+            let thumb = ((height * height + view.log_rows.total / 2) / view.log_rows.total)
+                .clamp(1, height.saturating_sub(1).max(1));
+            let travel = height - thumb;
+            let start = (position * travel + max_offset / 2) / max_offset;
+            let thumb_style = if view.offset > 0 {
+                accent
+            } else {
+                tint(Color::Rgb(67, 80, 92))
+            };
+            for i in 0..height {
+                let (glyph, style) = if (start..start + thumb).contains(&i) {
+                    ("┃", thumb_style)
+                } else {
+                    ("⠂", tint(Color::Rgb(56, 67, 78)))
+                };
+                frame.buffer_mut()[(log_area.right(), log_area.y + i as u16)]
+                    .set_symbol(glyph)
+                    .set_style(style);
+            }
+        }
         let mut rows = Vec::new();
         let mut seen = 0;
-        for s in logs.lines.iter().rev() {
+        for (s, &n) in logs.lines.iter().zip(&view.log_rows.heights).rev() {
             if rows.len() >= height {
                 break;
             }
-            let parts = wrap(s, log_area.width);
-            if seen + parts.len() <= view.offset {
-                seen += parts.len();
+            if seen + n <= view.offset {
+                seen += n;
                 continue;
             }
             let message = s
@@ -916,7 +952,7 @@ fn draw(frame: &mut Frame, preview: &ConfigPreview, view: &mut View, logs: &Logs
             } else {
                 Style::default()
             };
-            for part in parts.into_iter().rev() {
+            for part in wrap(s, log_area.width).into_iter().rev() {
                 if seen >= view.offset && rows.len() < height {
                     let line = if s.starts_with("[server]") && style == muted {
                         log_line(part, muted, accent, tint(Color::Rgb(163, 184, 75)))
@@ -927,10 +963,6 @@ fn draw(frame: &mut Frame, preview: &ConfigPreview, view: &mut View, logs: &Logs
                 }
                 seen += 1;
             }
-        }
-        if rows.len() < height && view.offset > 0 {
-            view.offset = seen.saturating_sub(height);
-            return draw(frame, preview, view, logs);
         }
         rows.reverse();
         frame.render_widget(List::new(rows), log_area);
@@ -976,10 +1008,11 @@ fn draw(frame: &mut Frame, preview: &ConfigPreview, view: &mut View, logs: &Logs
             }
             Panel::Stats => "   Tab Models   Shift+Tab Logs".into(),
             Panel::Logs => {
-                if area.width < 76 {
+                if area.width < 88 {
                     "   Tab Stats   M Models   ↑↓ Scroll   End Follow".into()
                 } else {
-                    "   Tab Stats   M Models    ↑↓ Scroll    PgUp/PgDn    End Follow".into()
+                    "   Tab Stats   M Models    ↑↓ Scroll    PgUp/PgDn    Home Top    End Follow"
+                        .into()
                 }
             }
         }
@@ -1042,6 +1075,42 @@ fn log_line<'a>(part: &'a str, muted: Style, accent: Style, ok: Style) -> Line<'
         spans.push(Span::styled(token, style));
     }
     Line::from(spans)
+}
+
+/// One wrapped height per retained record. Only a width change needs a full reflow.
+#[derive(Default)]
+struct LogRows {
+    width: u16,
+    count: usize,
+    heights: std::collections::VecDeque<usize>,
+    total: usize,
+}
+
+impl LogRows {
+    fn update(&mut self, logs: &Logs, area: Rect, offset: &mut usize) -> usize {
+        let added = logs.count.saturating_sub(self.count).min(logs.lines.len());
+        self.count = logs.count;
+        let retained = logs.lines.len() - added;
+        if self.width != area.width {
+            self.width = area.width;
+            self.heights.clear();
+            self.total = 0;
+        }
+        while self.heights.len() > retained {
+            self.total -= self.heights.pop_front().unwrap();
+        }
+        for (index, line) in logs.lines.iter().enumerate().skip(self.heights.len()) {
+            let n = wrap(line, area.width).len();
+            self.heights.push_back(n);
+            self.total += n;
+            if *offset > 0 && index >= retained {
+                *offset = offset.saturating_add(n);
+            }
+        }
+        let max = self.total.saturating_sub(usize::from(area.height));
+        *offset = (*offset).min(max);
+        max
+    }
 }
 
 fn wrap(text: &str, width: u16) -> Vec<&str> {
@@ -1646,6 +1715,69 @@ mod tests {
     }
 
     #[test]
+    fn log_scrollbar_tracks_position_follow_and_exit() {
+        let mut term = Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
+        let mut view = View::default();
+        let mut logs = Logs::default();
+        let preview = preview();
+        let rows = render_rows(&mut term, &preview, &mut view, &logs);
+        assert!(
+            rows.iter()
+                .any(|r| r.contains(" Logs ") && r.contains("● LIVE"))
+        );
+        for n in 0..100 {
+            logs.push(format!("record-{n:03}"));
+        }
+        let rows = render_rows(&mut term, &preview, &mut view, &logs);
+        assert!(
+            rows.iter()
+                .any(|r| r.contains("record-099") && r.contains('┃'))
+        );
+        view.navigate(KeyCode::Home.into());
+        let rows = render_rows(&mut term, &preview, &mut view, &logs);
+        assert!(rows.iter().any(|r| r.contains("↑ TOP")));
+        assert!(
+            rows.iter()
+                .any(|r| r.contains("record-000") && r.contains('┃'))
+        );
+        view.navigate(KeyCode::PageDown.into());
+        logs.push("x".repeat(300));
+        let rows = render_rows(&mut term, &preview, &mut view, &logs);
+        assert!(rows.iter().any(|r| r.contains(" Logs ") && r.contains('%')));
+        assert!(
+            rows.iter()
+                .any(|r| r.contains("record-010") && r.contains('⠂'))
+        );
+        view.navigate(KeyCode::End.into());
+        view.status = Some("Stopped".into());
+        let rows = render_rows(&mut term, &preview, &mut view, &logs);
+        assert!(rows.iter().any(|r| r.contains("↓ END")));
+    }
+
+    #[test]
+    fn log_rows_track_reflow_and_buffer_eviction() {
+        let mut logs = Logs::default();
+        let mut cache = LogRows::default();
+        let mut offset = 0;
+        for _ in 0..2000 {
+            logs.push("ab界cd".into());
+        }
+        let area = Rect::new(0, 0, 4, 10);
+        assert_eq!(cache.update(&logs, area, &mut offset), 3990);
+        offset = 50;
+        logs.push("x".into());
+        assert_eq!(cache.update(&logs, area, &mut offset), 3989);
+        assert_eq!(offset, 51);
+        assert_eq!(
+            cache.update(&logs, Rect::new(0, 0, 6, 10), &mut offset),
+            1990
+        );
+        offset = usize::MAX;
+        assert_eq!(cache.update(&logs, area, &mut offset), 3989);
+        assert_eq!(offset, 3989);
+    }
+
+    #[test]
     fn scroll_clamps_and_returns_to_latest() {
         let mut t = Terminal::new(ratatui::backend::TestBackend::new(40, 12)).unwrap();
         let mut logs = Logs::default();
@@ -1654,7 +1786,7 @@ mod tests {
         }
         let mut view = View {
             offset: 100,
-            count: logs.count,
+
             ..Default::default()
         };
         let preview = ConfigPreview {
