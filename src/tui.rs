@@ -2,8 +2,10 @@
 mod contours;
 mod models;
 mod session;
+mod shortcuts;
 mod speeds;
 mod stats;
+mod theme;
 
 use crate::app::{Picker, PickerAction};
 use crate::config::{BexeConfig, ConfigPreview, DiscoveredConfig};
@@ -294,6 +296,15 @@ fn branded<'a>(mut line: Line<'a>, width: u16, accent: Style, muted: Style) -> L
     line
 }
 
+// Keep the same three-cell gutter when the selection moves.
+fn selection_marker(selected: bool, continuation: bool, accent: Style) -> Span<'static> {
+    match (selected, continuation) {
+        (false, _) => Span::raw("   "),
+        (true, false) => Span::styled("▎⬢ ", accent),
+        (true, true) => Span::styled("▎  ", accent),
+    }
+}
+
 fn render(frame: &mut Frame, picker: &Picker) {
     let mut area = frame.area();
     let wide = area.width >= 90;
@@ -322,10 +333,10 @@ fn render(frame: &mut Frame, picker: &Picker) {
     let color = std::env::var_os("NO_COLOR").is_none_or(|v| v.is_empty());
     let (accent, muted, selected, error) = if color {
         (
-            bold.fg(Color::Rgb(255, 122, 61)),
-            Style::default().fg(Color::Rgb(154, 164, 173)),
-            Style::default().bg(Color::Rgb(30, 37, 43)),
-            bold.fg(Color::LightRed),
+            bold.fg(theme::ACCENT),
+            Style::default().fg(theme::FG_2),
+            Style::default().bg(theme::RAISED),
+            bold.fg(theme::ERR),
         )
     } else {
         (
@@ -335,19 +346,17 @@ fn render(frame: &mut Frame, picker: &Picker) {
             bold,
         )
     };
-    let valid_style = if color { bold.fg(Color::Green) } else { bold };
-    let warn_style = if color { bold.fg(Color::Yellow) } else { bold };
+    let valid_style = if color { bold.fg(theme::OK) } else { bold };
+    let warn_style = if color { bold.fg(theme::WARN) } else { bold };
     let mut rule = muted;
-    let mut launch = bold.add_modifier(Modifier::REVERSED);
     if color {
-        let bg = Color::Rgb(9, 11, 13);
+        let bg = theme::BG;
         frame.render_widget(
-            Block::default().style(Style::default().bg(bg).fg(Color::Rgb(233, 236, 238))),
+            Block::default().style(Style::default().bg(bg).fg(theme::FG)),
             frame.area(),
         );
         contours::draw(frame, area);
-        rule = Style::default().fg(Color::Rgb(42, 51, 60));
-        launch = bold.bg(Color::Rgb(255, 122, 61)).fg(bg);
+        rule = Style::default().fg(theme::RULE);
     }
     if !compact {
         for y in [top.bottom() - 2, bottom.y] {
@@ -399,17 +408,22 @@ fn render(frame: &mut Frame, picker: &Picker) {
                 (format!("! {}", file_name(path)), path, error)
             }
         };
-        let mut lines = vec![Line::styled(name, style)];
+        let marked = position == picker.selected();
+        let mut lines = vec![Line::from(vec![
+            selection_marker(marked, false, accent),
+            Span::styled(name, style),
+        ])];
         if detail_rows {
-            lines.push(Line::styled(file_name(path), muted));
+            lines.push(Line::from(vec![
+                selection_marker(marked, true, accent),
+                Span::styled(file_name(path), muted),
+            ]));
         }
         ListItem::new(lines)
     });
     let mut state =
         ListState::default().with_selected((!visible.is_empty()).then_some(picker.selected()));
-    let list = List::new(items)
-        .highlight_symbol(" › ")
-        .highlight_style(selected);
+    let list = List::new(items).highlight_style(selected);
     frame.render_stateful_widget(list, left, &mut state);
 
     let mut lines = Vec::new();
@@ -523,34 +537,49 @@ fn render(frame: &mut Frame, picker: &Picker) {
         preview_area,
     );
     if overflow {
-        let hint = if offset == 0 {
-            "  PgDn  more below"
+        let (key, action) = if offset == 0 {
+            ("PgDn", "More below")
         } else if offset >= max_scroll {
-            "  PgUp  more above"
+            ("PgUp", "More above")
         } else {
-            "  PgUp / PgDn  more above and below"
+            ("PgUp/PgDn", "Scroll preview")
         };
-        frame.render_widget(Line::styled(hint, muted), hint_area);
+        frame.render_widget(
+            Line::from(vec![
+                Span::styled(format!("  {key} "), accent),
+                Span::styled(action, muted),
+            ]),
+            hint_area,
+        );
     }
     let footer = if let Some(msg) = picker.message() {
         Line::styled(msg, error)
     } else if picker.searching() {
-        Line::from(" Enter  Apply    Esc  Close search")
-    } else if width < 54 {
-        Line::from(" ↑↓ Move  e Edit  Enter Run  q Quit")
+        shortcuts::line(width, color, ("Enter", "Apply"), &[("Esc", "Close search")])
+    } else if width < 50 {
+        shortcuts::line(
+            width,
+            color,
+            ("Enter", "Launch"),
+            &[
+                ("↑↓", "Select"),
+                ("e", "Edit"),
+                ("q", "Quit"),
+                ("/", "Search"),
+            ],
+        )
     } else {
-        Line::from(vec![
-            Span::styled(" Enter  Launch ", launch),
-            Span::raw("    "),
-            Span::styled("↑↓ ", accent),
-            Span::raw("Navigate    "),
-            Span::styled("e ", accent),
-            Span::raw("Edit    "),
-            Span::styled("/ ", accent),
-            Span::raw("Search    "),
-            Span::styled("q ", accent),
-            Span::raw("Quit"),
-        ])
+        shortcuts::line(
+            width,
+            color,
+            ("Enter", "Launch"),
+            &[
+                ("↑↓", "Select"),
+                ("e", "Edit"),
+                ("/", "Search"),
+                ("q", "Quit"),
+            ],
+        )
     };
     frame.render_widget(
         footer,
@@ -663,11 +692,12 @@ mod tests {
             .iter()
             .map(|cell| cell.symbol())
             .collect::<String>();
-        assert_eq!(text.matches('⬢').count(), 1);
+        assert_eq!(text.matches('⬢').count(), 2);
         assert!(text.contains("⬢ BEXE"));
         assert!(text.contains(concat!("BEXE  v", env!("CARGO_PKG_VERSION"))));
         assert!(text.contains("Basalt configurations (1)"));
-        assert!(text.contains("Test model"));
+        assert!(text.contains("▎⬢ Test model"));
+        assert!(text.contains("▎  basalt_config.test.json"));
         assert!(text.contains("model.basalt"));
     }
 
@@ -816,7 +846,7 @@ mod tests {
             "Test model",
             "127.0.0.1:8080",
             "8192",
-            "Enter Run",
+            "Enter Launch",
         ] {
             assert!(text.contains(label), "{text}");
         }

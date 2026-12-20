@@ -72,17 +72,10 @@ fn pattern(screen: Rect, panel: Rect) -> Vec<Dot> {
             if dots == 0 {
                 continue;
             }
-            let (r, g, b) = match level {
-                2 => (191., 137., 69.),
-                3 | 5 => (201., 86., 35.),
-                7 | 13 => (121., 55., 30.),
-                _ => (43., 53., 62.),
-            };
-            let tint = |base: f32, target: f32| (base + (target - base) * fade) as u8;
             result.push((
                 (x, y),
                 char::from_u32(0x2800 + dots).unwrap(),
-                Color::Rgb(tint(9., r), tint(11., g), tint(13., b)),
+                super::theme::contour(level, fade),
             ));
         }
     }

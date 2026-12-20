@@ -1,3 +1,4 @@
+use super::theme;
 use super::*;
 use crate::{
     config::BexeConfig,
@@ -551,15 +552,11 @@ fn draw(frame: &mut Frame, preview: &ConfigPreview, view: &mut View, logs: &Logs
             Style::default()
         }
     };
-    let accent = tint(Color::Rgb(255, 122, 61)).add_modifier(Modifier::BOLD);
-    let muted = tint(Color::Rgb(154, 164, 173));
+    let accent = tint(theme::ACCENT).add_modifier(Modifier::BOLD);
+    let muted = tint(theme::FG_2);
     if color {
         frame.render_widget(
-            Block::default().style(
-                Style::default()
-                    .bg(Color::Rgb(9, 11, 13))
-                    .fg(Color::Rgb(233, 236, 238)),
-            ),
+            Block::default().style(Style::default().bg(theme::BG).fg(theme::FG)),
             screen,
         );
     }
@@ -574,7 +571,7 @@ fn draw(frame: &mut Frame, preview: &ConfigPreview, view: &mut View, logs: &Logs
         }
         let border = Block::bordered()
             .border_type(ratatui::widgets::BorderType::Rounded)
-            .border_style(tint(Color::Rgb(67, 80, 92)))
+            .border_style(tint(theme::BORDER))
             .padding(ratatui::widgets::Padding::symmetric(
                 2,
                 u16::from(panel.height >= 23),
@@ -614,14 +611,13 @@ fn draw(frame: &mut Frame, preview: &ConfigPreview, view: &mut View, logs: &Logs
         .as_deref()
         .or(preview.port.as_deref())
         .unwrap_or("8080");
-    let status_style = if matches!(state.as_str(), "Loaded" | "Ready") {
-        tint(Color::Rgb(163, 184, 75)).add_modifier(Modifier::BOLD)
-    } else {
-        accent
-    };
+    let (state, status_color) = dashboard_status(state);
+    let status_style = tint(status_color).add_modifier(Modifier::BOLD);
     let room = area
         .width
-        .saturating_sub((port.len() + state.len() + 7) as u16)
+        .saturating_sub(
+            (port.len() + unicode_width::UnicodeWidthStr::width(state.as_str()) + 7) as u16,
+        )
         .max(1);
     let model = if unicode_width::UnicodeWidthStr::width(model.as_str()) > usize::from(room) {
         format!("{}…", wrap(&model, room.saturating_sub(1))[0])
@@ -804,7 +800,7 @@ fn draw(frame: &mut Frame, preview: &ConfigPreview, view: &mut View, logs: &Logs
     frame.render_widget(
         Block::default()
             .borders(Borders::TOP)
-            .border_style(tint(Color::Rgb(56, 67, 78))),
+            .border_style(tint(theme::DIVIDER)),
         divider,
     );
     let tab = |panel| {
@@ -832,7 +828,7 @@ fn draw(frame: &mut Frame, preview: &ConfigPreview, view: &mut View, logs: &Logs
     let tab_area = body;
     let block = Block::default()
         .borders(Borders::TOP)
-        .border_style(tint(Color::Rgb(56, 67, 78)))
+        .border_style(tint(theme::DIVIDER))
         .title(tabs);
     let content = block.inner(body);
     frame.render_widget(block, body);
@@ -849,7 +845,7 @@ fn draw(frame: &mut Frame, preview: &ConfigPreview, view: &mut View, logs: &Logs
         content
     };
     let selected_style = if color {
-        Style::default().bg(Color::Rgb(30, 37, 43))
+        Style::default().bg(theme::RAISED)
     } else {
         bold.add_modifier(Modifier::REVERSED)
     };
@@ -885,7 +881,7 @@ fn draw(frame: &mut Frame, preview: &ConfigPreview, view: &mut View, logs: &Logs
             if view.status.is_some() {
                 ("↓ END".to_owned(), muted)
             } else {
-                ("● LIVE".to_owned(), tint(Color::Rgb(163, 184, 75)))
+                ("● LIVE".to_owned(), tint(theme::ONLINE))
             }
         } else if position == 0 {
             ("↑ TOP".to_owned(), accent)
@@ -910,13 +906,13 @@ fn draw(frame: &mut Frame, preview: &ConfigPreview, view: &mut View, logs: &Logs
             let thumb_style = if view.offset > 0 {
                 accent
             } else {
-                tint(Color::Rgb(67, 80, 92))
+                tint(theme::BORDER)
             };
             for i in 0..height {
                 let (glyph, style) = if (start..start + thumb).contains(&i) {
                     ("┃", thumb_style)
                 } else {
-                    ("⠂", tint(Color::Rgb(56, 67, 78)))
+                    ("⠂", tint(theme::DIVIDER))
                 };
                 frame.buffer_mut()[(log_area.right(), log_area.y + i as u16)]
                     .set_symbol(glyph)
@@ -942,11 +938,11 @@ fn draw(frame: &mut Frame, preview: &ConfigPreview, view: &mut View, logs: &Logs
                 })
                 .unwrap_or("");
             let style = if message.starts_with("error:") || message.starts_with("error ") {
-                tint(Color::LightRed)
+                tint(theme::ERR)
             } else if message.starts_with("warning:") || message.starts_with("warn ") {
-                tint(Color::Yellow)
+                tint(theme::WARN)
             } else if message.starts_with("ready ") || message.starts_with("loaded ") {
-                tint(Color::Rgb(163, 184, 75))
+                tint(theme::OK)
             } else if s.starts_with("[server]") {
                 muted
             } else {
@@ -955,7 +951,7 @@ fn draw(frame: &mut Frame, preview: &ConfigPreview, view: &mut View, logs: &Logs
             for part in wrap(s, log_area.width).into_iter().rev() {
                 if seen >= view.offset && rows.len() < height {
                     let line = if s.starts_with("[server]") && style == muted {
-                        log_line(part, muted, accent, tint(Color::Rgb(163, 184, 75)))
+                        log_line(part, muted, accent, tint(theme::OK))
                     } else {
                         Line::styled(part, style)
                     };
@@ -967,21 +963,24 @@ fn draw(frame: &mut Frame, preview: &ConfigPreview, view: &mut View, logs: &Logs
         rows.reverse();
         frame.render_widget(List::new(rows), log_area);
     }
-    let keys = if view.status.is_some() {
-        if view.return_to_picker {
-            " Enter  Back to configurations"
-        } else {
-            " Enter  Exit"
-        }
+    let primary = if view.status.is_some() {
+        (
+            "Enter",
+            if view.return_to_picker {
+                "Back to configurations"
+            } else {
+                "Exit"
+            },
+        )
     } else if view.stopping {
-        " Ctrl+C  Force stop"
+        ("Ctrl+C", "Force stop")
     } else {
-        " Ctrl+C  Stop"
+        ("Ctrl+C", "Stop")
     };
     let hints = if view.status.is_some() {
-        "   ↑↓ Scroll   End Follow".to_owned()
+        vec![("↑↓", "Scroll"), ("Home", "Top"), ("End", "Bottom")]
     } else if view.stopping {
-        String::new()
+        vec![]
     } else {
         match view.panel {
             Panel::Models => {
@@ -999,42 +998,47 @@ fn draw(frame: &mut Frame, preview: &ConfigPreview, view: &mut View, logs: &Logs
                         .health
                         .as_ref()
                         .is_some_and(|health| health.loading || health.status == "starting"),
-                    area.width,
                 );
-                if view.model_detail_overflow && area.width >= 90 {
-                    hint.push_str("   PgUp/PgDn Detail");
+                if view.model_detail_overflow {
+                    hint.push(("PgUp/PgDn", "Details"));
                 }
                 hint
             }
-            Panel::Stats => "   Tab Models   Shift+Tab Logs".into(),
-            Panel::Logs => {
-                if area.width < 88 {
-                    "   Tab Stats   M Models   ↑↓ Scroll   End Follow".into()
-                } else {
-                    "   Tab Stats   M Models    ↑↓ Scroll    PgUp/PgDn    Home Top    End Follow"
-                        .into()
-                }
-            }
+            Panel::Stats => vec![("Tab", "Models"), ("Shift+Tab", "Logs")],
+            Panel::Logs => vec![
+                ("Tab", "Stats"),
+                ("M", "Models"),
+                ("↑↓", "Scroll"),
+                ("End", "Follow"),
+                ("Home", "Top"),
+                ("PgUp/PgDn", "Page"),
+            ],
         }
     };
     frame.render_widget(
-        Line::from(vec![
-            Span::styled(
-                format!("{keys} "),
-                if color {
-                    bold.fg(Color::Rgb(9, 11, 13)).bg(Color::Rgb(255, 122, 61))
-                } else {
-                    bold.add_modifier(Modifier::REVERSED)
-                },
-            ),
-            Span::styled(hints, muted),
-        ]),
+        super::shortcuts::line(footer.width, color, primary, &hints),
         footer,
     );
 }
 
 fn reading(value: Option<f64>, unit: &str) -> String {
     value.map_or("—".into(), |n| format!("{n:.0}{unit}"))
+}
+
+fn dashboard_status(mut state: String) -> (String, Color) {
+    if let Some(first) = state.get_mut(..1) {
+        first.make_ascii_uppercase();
+    }
+    let (icon, color) = match state.split_whitespace().next().unwrap_or("") {
+        "Loaded" | "Ready" => ("●", theme::ONLINE),
+        "Asleep" => ("◌", theme::GLASS),
+        "Loading" | "Starting" | "Connecting" => ("◐", theme::WARN),
+        "Generating" | "Reading" => ("●", theme::ACCENT),
+        "Stopping" | "Warning" => ("◐", theme::WARN),
+        "Failed" | "Error" => ("×", theme::ERR),
+        _ => ("○", theme::FG_3),
+    };
+    (format!("{icon} {state}"), color)
 }
 
 fn meter(
@@ -1046,19 +1050,24 @@ fn meter(
     muted: Style,
 ) -> Line<'static> {
     let fill = ratio.map(|r| (r.clamp(0., 1.) * width as f64).round() as usize);
-    Line::from(vec![
-        Span::styled(format!(" {label:<8}"), muted),
-        Span::styled("━".repeat(fill.unwrap_or(0)), accent),
-        Span::styled(
-            if let Some(n) = fill {
-                "─".repeat(width - n)
+    let mut line = Line::from(Span::styled(format!(" {label:<8}"), muted));
+    if let Some(n) = fill {
+        // Use the ember band only, scaled to the full meter, so low usage stays dim.
+        for cell in 0..n {
+            let style = if accent.fg.is_some() {
+                let fraction = (cell + 1) as f64 / width as f64;
+                accent.fg(theme::heat(0.38 + 0.34 * fraction))
             } else {
-                " ".repeat(width)
-            },
-            muted,
-        ),
-        Span::raw(format!("  {value}")),
-    ])
+                accent
+            };
+            line.push_span(Span::styled("━", style));
+        }
+        line.push_span(Span::styled("─".repeat(width - n), muted));
+    } else {
+        line.push_span(" ".repeat(width));
+    }
+    line.push_span(format!("  {value}"));
+    line
 }
 
 fn log_line<'a>(part: &'a str, muted: Style, accent: Style, ok: Style) -> Line<'a> {
@@ -1134,6 +1143,34 @@ fn wrap(text: &str, width: u16) -> Vec<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dashboard_icons_distinguish_states_without_color() {
+        assert_eq!(dashboard_status("Ready".into()).1, theme::ONLINE);
+        assert_eq!(dashboard_status("Loading 42%".into()).1, theme::WARN);
+        assert_eq!(dashboard_status("Failed".into()).1, theme::ERR);
+        for (state, expected) in [
+            ("Ready", "● Ready"),
+            ("generating", "● Generating"),
+            ("Loading 67%", "◐ Loading 67%"),
+            ("asleep", "◌ Asleep"),
+            ("Unloaded", "○ Unloaded"),
+            ("Failed (1)", "× Failed (1)"),
+        ] {
+            assert_eq!(dashboard_status(state.into()).0, expected);
+        }
+    }
+
+    #[test]
+    fn meter_colors_only_the_filled_segment() {
+        let plain = Style::default();
+        let bar = |style| meter("LOAD", Some(0.5), "50%".into(), 8, style, plain);
+        let colored = bar(plain.fg(Color::Red));
+        assert_ne!(colored.spans[1].style.fg, colored.spans[4].style.fg);
+        assert_eq!(colored.spans[5].style, plain);
+        assert_eq!(bar(plain).to_string(), " LOAD    ━━━━────  50%");
+        assert!(bar(plain).spans.iter().all(|span| span.style.fg.is_none()));
+    }
 
     fn live_model(id: &str, status: &str) -> model_api::Model {
         model_api::Model {

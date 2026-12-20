@@ -24,6 +24,17 @@ pub(super) fn draw(
         );
         return;
     };
+    let colored = accent.fg.is_some();
+    let value_style = if colored {
+        Style::default().fg(theme::heat(1.))
+    } else {
+        Style::default()
+    };
+    let record = if colored {
+        accent.fg(theme::heat(0.82))
+    } else {
+        accent
+    };
     let (last, totals) = if area.width >= 98 && area.height >= 6 {
         let [left_half, right_half] =
             Layout::horizontal([Constraint::Percentage(50), Constraint::Min(0)]).areas(area);
@@ -58,15 +69,20 @@ pub(super) fn draw(
     let prefill = m.best.prefill.as_ref().and_then(|b| b.tok_s);
     let best = prefill.or_else(|| m.recent_prefill());
     let mut column = |area: Rect, title: &str, rows: &[(&str, Option<String>)]| {
-        let mut lines = vec![Line::styled(title, accent), Line::default()];
+        let mut lines = vec![Line::styled(title, muted), Line::default()];
         for (label, value) in rows {
+            let best = label.starts_with("Best ") && value.is_some();
             let value = value.as_deref().unwrap_or("—");
             let space = (area.width as usize).saturating_sub(label.len() + value.chars().count());
-            lines.push(Line::from(vec![
-                Span::styled(*label, muted),
-                Span::raw(" ".repeat(space.max(1))),
-                Span::raw(value),
-            ]));
+            let mut line = Line::styled(*label, muted);
+            if best && space >= 3 {
+                line.push_span(" ".repeat(space - 2));
+                line.push_span(Span::styled("⬢ ", record));
+            } else {
+                line.push_span(" ".repeat(space.max(1)));
+            }
+            line.push_span(Span::styled(value, value_style));
+            lines.push(line);
         }
         frame.render_widget(Paragraph::new(lines), area);
     };
@@ -123,11 +139,11 @@ fn bars(frame: &mut Frame, area: Rect, requests: &[Request], accent: Style, mute
     let mut lines = vec![
         Line::styled(
             format!("TOKENS PER REQUEST   Last {}", samples.len()),
-            accent,
+            muted,
         ),
         Line::default(),
         Line::from(vec![
-            Span::styled("▒ Prompt read   ", muted),
+            Span::styled("⢕ Prompt read   ", muted),
             Span::styled("█ Generated", accent),
         ]),
         Line::default(),
@@ -145,19 +161,24 @@ fn bars(frame: &mut Frame, area: Rect, requests: &[Request], accent: Style, mute
         let height = area.height.saturating_sub(5);
         let width = area.width as usize;
         for y in (1..=height).rev() {
+            let generated = if accent.fg.is_some() {
+                accent.fg(theme::heat(0.48 + 0.52 * y as f64 / height as f64))
+            } else {
+                accent
+            };
             let mut line = Line::default();
             for (i, sample) in samples.iter().enumerate() {
                 let w = (i + 1) * width / samples.len() - i * width / samples.len() - 1;
                 let scale = |n: u64| (n as u128 * height as u128).div_ceil(peak as u128);
                 let (glyph, style) = match sample {
-                    Some((p, g)) if *g == 0 && scale(*p) >= y as u128 => ("▒", muted),
+                    Some((p, g)) if *g == 0 && scale(*p) >= y as u128 => ("⢕", muted),
                     Some((p, _))
                         if (*p as u128 * height as u128 + peak as u128 / 2) / peak as u128
                             >= y as u128 =>
                     {
-                        ("▒", muted)
+                        ("⢕", muted)
                     }
-                    Some((p, g)) if scale(p.saturating_add(*g)) >= y as u128 => ("█", accent),
+                    Some((p, g)) if scale(p.saturating_add(*g)) >= y as u128 => ("█", generated),
                     None if y == 1 => ("─", muted),
                     _ => (" ", muted),
                 };
@@ -194,6 +215,30 @@ mod tests {
     }
 
     #[test]
+    fn stats_heat_and_records_respect_color_mode() {
+        let m: Metrics = serde_json::from_str(r#"{"best":{"decode":{"tok_s":120}},"requests":[{"prompt_tokens":0,"reused":0,"output_tokens":100}]}"#).unwrap();
+        let mut t = Terminal::new(TestBackend::new(144, 12)).unwrap();
+        for color in [Some(Color::Red), None] {
+            let accent = Style {
+                fg: color,
+                ..Default::default()
+            };
+            t.draw(|f| draw(f, f.area(), Some(&m), accent, Style::default()))
+                .unwrap();
+            let buf = t.backend().buffer();
+            let record = buf.content().iter().find(|c| c.symbol() == "⬢").unwrap();
+            assert_eq!(record.fg, color.map_or(Color::Reset, |_| theme::heat(0.82)));
+            assert_eq!(
+                buf[(1, 4)].fg,
+                color.map_or(Color::Reset, |_| theme::heat(1.))
+            );
+            if color.is_none() {
+                assert!(buf.content().iter().all(|c| c.fg == Color::Reset));
+            }
+        }
+    }
+
+    #[test]
     fn renders_recent_requests_oldest_first() {
         let m: Metrics = serde_json::from_str(
             r#"{"requests":[
@@ -222,11 +267,11 @@ mod tests {
             .iter()
             .skip(4)
             .map(|row| chart(row))
-            .find(|row| row.contains('▒') && row.contains('█'))
+            .find(|row| row.contains('⢕') && row.contains('█'))
             .unwrap_or_else(|| panic!("missing bars: {rows:#?}"));
         let oldest = row
             .chars()
-            .position(|symbol| symbol == '▒')
+            .position(|symbol| symbol == '⢕')
             .unwrap_or_else(|| panic!("missing prompt bar: {row:?}"));
         let newest = row
             .chars()

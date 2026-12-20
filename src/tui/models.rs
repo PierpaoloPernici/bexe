@@ -116,17 +116,16 @@ fn status_style(state: ModelState, color: bool) -> Style {
         return Style::default().add_modifier(Modifier::BOLD);
     }
     let color = match state {
-        ModelState::Loaded => Color::Rgb(163, 184, 75),
-        ModelState::Loading | ModelState::Reading | ModelState::Generating => {
-            Color::Rgb(255, 122, 61)
-        }
-        ModelState::Asleep => Color::Cyan,
-        ModelState::ParkedInRam => Color::Magenta,
-        ModelState::Failed => Color::LightRed,
+        ModelState::Loaded => theme::OK,
+        ModelState::Loading => theme::WARN,
+        ModelState::Reading | ModelState::Generating => theme::ACCENT,
+        ModelState::Asleep => theme::GLASS,
+        ModelState::ParkedInRam => theme::T_PEER,
+        ModelState::Failed => theme::ERR,
         ModelState::Starting
         | ModelState::Unloaded
         | ModelState::Unavailable
-        | ModelState::Unknown => Color::DarkGray,
+        | ModelState::Unknown => theme::FG_3,
     };
     Style::default().fg(color).add_modifier(Modifier::BOLD)
 }
@@ -262,7 +261,8 @@ pub(super) fn draw(
         .unwrap_or(10)
         .clamp(10, 22) as u16)
         .min(list_panel.width.saturating_sub(13).max(8));
-    let rows = models.iter().map(|model| {
+    let selected_index = state.selected_index(models);
+    let rows = models.iter().enumerate().map(|(index, model)| {
         let model_state = model.state(activity);
         let is_pending = pending.is_some_and(|pending| pending.model_id == model.id);
         let label = if is_pending {
@@ -271,23 +271,27 @@ pub(super) fn draw(
             state_label(model, model_state)
         };
         let style = if is_pending {
-            accent
+            status_style(ModelState::Loading, color)
         } else {
             status_style(model_state, color)
         };
         Row::new(vec![
-            Cell::from(model.id.clone()),
+            Cell::from(Line::from(vec![
+                selection_marker(selected_index == Some(index), false, accent),
+                Span::raw(model.id.as_str()),
+            ])),
             Cell::from(Span::styled(
                 format!("{} {}", state_icon(model_state), label),
                 style,
             )),
         ])
     });
-    let table = Table::new(rows, [Constraint::Min(8), Constraint::Length(status_width)])
-        .highlight_symbol(" › ")
-        .row_highlight_style(selected)
-        .column_spacing(2);
-    let selected_index = state.selected_index(models);
+    let table = Table::new(
+        rows,
+        [Constraint::Min(11), Constraint::Length(status_width)],
+    )
+    .row_highlight_style(selected)
+    .column_spacing(2);
     let mut table_state = TableState::default()
         .with_selected(selected_index)
         .with_offset(state.list_offset);
@@ -309,7 +313,7 @@ pub(super) fn draw(
         .map(|pending| pending.action.pending_label().to_owned())
         .unwrap_or_else(|| state_label(model, model_state));
     let status_value_style = if is_pending.is_some() {
-        accent
+        status_style(ModelState::Loading, color)
     } else {
         status_style(model_state, color)
     };
@@ -454,8 +458,7 @@ pub(super) fn footer(
     state: &State,
     pending: Option<&PendingCommand>,
     initializing: bool,
-    width: u16,
-) -> String {
+) -> Vec<super::shortcuts::Hint> {
     let blocked =
         controls_blocked_with_initialization(models, activity, pending.is_some(), initializing);
     let mut actions = Vec::new();
@@ -465,33 +468,18 @@ pub(super) fn footer(
     {
         let available = model.actions(activity, false);
         if let Some(action) = model.primary_action(activity, false) {
-            actions.push(format!("Enter {}", action.verb()));
+            actions.push(("Enter", action.verb()));
         }
         if available.contains(&Action::Unload) {
-            actions.push("U Unload".into());
+            actions.push(("U", "Unload"));
         }
         if available.contains(&Action::Sleep) {
-            actions.push("S Sleep".into());
+            actions.push(("S", "Sleep"));
         }
     }
-    let nav = "↑↓ Select";
-    let tabs = "Tab Logs";
-    let base = format!("{nav}   {tabs}");
-    let budget = usize::from(width).saturating_sub(17);
-    if base.chars().count() > budget {
-        return format!("   {tabs}");
-    }
-    let mut parts = vec![nav.to_owned()];
-    let mut used = nav.chars().count();
-    for action in actions {
-        let needed = action.chars().count() + 3;
-        if used + needed + 3 + tabs.chars().count() <= budget {
-            parts.push(action);
-            used += needed;
-        }
-    }
-    parts.push(tabs.to_owned());
-    format!("   {}", parts.join("   "))
+    actions.insert(0, ("↑↓", "Select"));
+    actions.push(("Tab", "Logs"));
+    actions
 }
 #[cfg(test)]
 mod tests {
@@ -587,7 +575,7 @@ mod tests {
             "{rows:#?}"
         );
         assert!(
-            rows.iter().any(|row| row.contains("Inkling 2 Mini")),
+            rows.iter().any(|row| row.contains("▎⬢ Inkling 2 Mini")),
             "{rows:#?}"
         );
         assert!(
@@ -780,7 +768,15 @@ mod tests {
         let plain = status_style(ModelState::Loaded, false);
         assert!(plain.fg.is_none());
         let colored = status_style(ModelState::Loaded, true);
-        assert_eq!(colored.fg, Some(Color::Rgb(163, 184, 75)));
+        assert_eq!(colored.fg, Some(theme::OK));
+        assert_eq!(
+            status_style(ModelState::Loading, true).fg,
+            Some(theme::WARN)
+        );
+        assert_eq!(
+            status_style(ModelState::Generating, true).fg,
+            Some(theme::ACCENT)
+        );
 
         let mut state = State::default();
         let backend = TestBackend::new(60, 5);

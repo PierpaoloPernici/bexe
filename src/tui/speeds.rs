@@ -108,7 +108,7 @@ fn chart(frame: &mut Frame, area: Rect, history: &[Option<f64>], color: Color) {
         .background_color(if color == Color::Reset {
             Color::Reset
         } else {
-            Color::Rgb(9, 11, 13)
+            theme::BG
         })
         .x_bounds([0., 59.])
         .y_bounds([0., peak * 1.05])
@@ -132,6 +132,21 @@ fn chart(frame: &mut Frame, area: Rect, history: &[Option<f64>], color: Color) {
             }
         });
     frame.render_widget(graph, area);
+    // Color the rendered Braille cells so steep segments span the gradient too.
+    if color != Color::Reset {
+        let buf = frame.buffer_mut();
+        for y in area.top()..area.bottom() {
+            let level =
+                (area.bottom() - y - 1) as f64 / area.height.saturating_sub(1).max(1) as f64;
+            let tint = theme::heat(level);
+            for x in area.left()..area.right() {
+                let cell = &mut buf[(x, y)];
+                if cell.symbol() != " " {
+                    cell.set_fg(tint);
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -147,8 +162,19 @@ mod tests {
             .unwrap();
         let buf = t.backend().buffer();
         assert!(buf.content()[..60].iter().any(|c| c.symbol() != " "));
+        assert!(buf.content()[..60].iter().any(|c| c.fg == theme::heat(1.)));
+        assert_eq!(buf[(0, 4)].fg, theme::heat(0.));
         for y in 0..5 {
             assert_eq!(buf[(30, y)].symbol(), " ");
         }
+        t.draw(|f| chart(f, f.area(), &history, Color::Reset))
+            .unwrap();
+        assert!(
+            t.backend()
+                .buffer()
+                .content()
+                .iter()
+                .all(|c| c.fg == Color::Reset)
+        );
     }
 }
