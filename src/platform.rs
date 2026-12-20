@@ -1,5 +1,7 @@
 use std::{
+    ffi::OsStr,
     io,
+    path::PathBuf,
     process::{Child, Command, ExitCode, ExitStatus},
 };
 
@@ -178,6 +180,158 @@ impl Drop for Shutdown {
     fn drop(&mut self) {
         for id in self.ids.drain(..) {
             signal_hook::low_level::unregister(id);
+        }
+    }
+}
+
+fn non_empty(value: Option<&OsStr>) -> Option<&OsStr> {
+    value.filter(|s| !s.is_empty())
+}
+
+fn user_config_path_for(
+    windows: bool,
+    xdg: Option<&OsStr>,
+    home: Option<&OsStr>,
+    appdata: Option<&OsStr>,
+) -> Option<PathBuf> {
+    if windows {
+        non_empty(appdata).map(|dir| PathBuf::from(dir).join("bexe").join("bexe.toml"))
+    } else if let Some(dir) = non_empty(xdg) {
+        Some(PathBuf::from(dir).join("bexe").join("bexe.toml"))
+    } else {
+        non_empty(home).map(|dir| {
+            PathBuf::from(dir)
+                .join(".config")
+                .join("bexe")
+                .join("bexe.toml")
+        })
+    }
+}
+
+/// Resolves the user configuration path from explicit environment values.
+pub fn user_config_path_with(
+    xdg: Option<&OsStr>,
+    home: Option<&OsStr>,
+    appdata: Option<&OsStr>,
+) -> Option<PathBuf> {
+    user_config_path_for(cfg!(windows), xdg, home, appdata)
+}
+
+/// Returns the platform-appropriate per-user `bexe.toml` path, if available.
+pub fn user_config_path() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        let appdata = std::env::var_os("APPDATA");
+        user_config_path_with(None, None, appdata.as_deref())
+    }
+    #[cfg(not(windows))]
+    {
+        let xdg = std::env::var_os("XDG_CONFIG_HOME");
+        let home = std::env::var_os("HOME");
+        user_config_path_with(xdg.as_deref(), home.as_deref(), None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn user_config_path_unix_precedence_and_fallbacks() {
+        assert_eq!(
+            user_config_path_for(
+                false,
+                Some(OsStr::new("/xdg")),
+                Some(OsStr::new("/home/alice")),
+                Some(OsStr::new("C:\\AppData")),
+            ),
+            Some(PathBuf::from("/xdg").join("bexe").join("bexe.toml"))
+        );
+        assert_eq!(
+            user_config_path_for(false, None, Some(OsStr::new("/home/alice")), None),
+            Some(
+                PathBuf::from("/home/alice")
+                    .join(".config")
+                    .join("bexe")
+                    .join("bexe.toml")
+            )
+        );
+        assert_eq!(
+            user_config_path_for(
+                false,
+                Some(OsStr::new("")),
+                Some(OsStr::new("/home/alice")),
+                None,
+            ),
+            Some(
+                PathBuf::from("/home/alice")
+                    .join(".config")
+                    .join("bexe")
+                    .join("bexe.toml")
+            )
+        );
+        assert_eq!(user_config_path_for(false, None, None, None), None);
+        assert_eq!(
+            user_config_path_for(false, Some(OsStr::new("")), Some(OsStr::new("")), None),
+            None
+        );
+    }
+
+    #[test]
+    fn user_config_path_windows_appdata_behavior() {
+        assert_eq!(
+            user_config_path_for(
+                true,
+                Some(OsStr::new("/xdg")),
+                Some(OsStr::new("/home/alice")),
+                Some(OsStr::new("C:\\Users\\Alice\\AppData\\Roaming")),
+            ),
+            Some(
+                PathBuf::from("C:\\Users\\Alice\\AppData\\Roaming")
+                    .join("bexe")
+                    .join("bexe.toml")
+            )
+        );
+        assert_eq!(
+            user_config_path_for(true, None, Some(OsStr::new("/home/alice")), None),
+            None
+        );
+        assert_eq!(
+            user_config_path_for(true, None, None, Some(OsStr::new(""))),
+            None
+        );
+    }
+
+    #[test]
+    fn user_config_path_with_matches_current_platform() {
+        #[cfg(not(windows))]
+        {
+            assert_eq!(
+                user_config_path_with(
+                    Some(OsStr::new("/custom-xdg")),
+                    Some(OsStr::new("/home/alice")),
+                    None,
+                ),
+                Some(PathBuf::from("/custom-xdg").join("bexe").join("bexe.toml"))
+            );
+            assert_eq!(
+                user_config_path_with(None, Some(OsStr::new("/home/alice")), None),
+                Some(
+                    PathBuf::from("/home/alice")
+                        .join(".config")
+                        .join("bexe")
+                        .join("bexe.toml")
+                )
+            );
+            assert_eq!(user_config_path_with(None, None, None), None);
+        }
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                user_config_path_with(None, None, Some(OsStr::new("C:\\AppData"))),
+                Some(PathBuf::from("C:\\AppData").join("bexe").join("bexe.toml"))
+            );
+            assert_eq!(user_config_path_with(None, None, None), None);
         }
     }
 }

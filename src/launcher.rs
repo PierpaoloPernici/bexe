@@ -53,10 +53,10 @@ pub fn effective_endpoint(
                 index += 2;
                 continue;
             }
-        } else if let Some(value) = arg.strip_prefix("--port=") {
-            if let Ok(parsed) = value.parse::<u16>() {
-                port = parsed;
-            }
+        } else if let Some(value) = arg.strip_prefix("--port=")
+            && let Ok(parsed) = value.parse::<u16>()
+        {
+            port = parsed;
         }
         index += 1;
     }

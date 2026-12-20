@@ -21,7 +21,21 @@ Browse configurations, preview model settings, launch inference servers and moni
 
 ## Quick start
 
-Build from the repository root with Rust 1.88 or newer.
+Install the latest prebuilt binary:
+
+**Linux / macOS**
+
+```sh
+curl -fsSL https://github.com/PierpaoloPernici/bexe/releases/latest/download/install.sh | sh
+```
+
+**Windows (PowerShell)**
+
+```powershell
+irm https://github.com/PierpaoloPernici/bexe/releases/latest/download/install.ps1 | iex
+```
+
+Pin a release with `BEXE_VERSION=v0.1.0` or set a custom destination with `BEXE_INSTALL_DIR=...`. Alternatively, build from source from the repository root with Rust 1.88 or newer:
 
 ```sh
 cargo install --locked --path .
@@ -32,19 +46,21 @@ configurations without Basalt, Rex or a GPU. Serving requires a working local
 [Basalt installation](https://basaltllm.com) on supported hardware and an OS
 supported by Basalt (Linux or Windows).
 
-Copy [bexe.example.toml](bexe.example.toml) to `bexe.toml` in your working
-directory. Set `basalt_root` to the directory containing Basalt's `bin/`.
-For example, if the two repositories are siblings and you run Bexe from
-its own repository, the entire file can be as short as
+### Onboarding
 
-```toml
-basalt_root = "../basalt"
+Run `bexe` directly inside your Basalt root — when `bin/basalt` (or `bin/basalt.exe` on Windows) exists in the current directory, Bexe works with zero configuration.
+
+To launch from anywhere, run `bexe init` to save `~/.config/bexe/bexe.toml` (or `%APPDATA%\bexe\bexe.toml` on Windows):
+
+```sh
+bexe init
 ```
 
-Run `bexe list` to check discovery. By default Bexe looks for
-`basalt_config*.json` in the Basalt root. Before launching, put your API
-key on the first line of `.api-key` in that root. Keep the file private
-and outside version control.
+Pass `--local` to write `./bexe.toml`, `--basalt-root <path>` to configure non-interactively, or `--force` to overwrite an existing file (or copy [bexe.example.toml](bexe.example.toml) manually).
+
+Before launching, put your API key on the first line of `.api-key` in the Basalt root. Keep the file private (`chmod 600 .api-key` on Unix) and outside version control.
+
+Run `bexe list` to check discovery (by default Bexe looks for `basalt_config*.json` in the Basalt root), then launch the picker:
 
 ```sh
 bexe
@@ -65,6 +81,7 @@ bexe run basalt_config.json -- --port 9000
 | `bexe list` | Print discovered configurations and their declared previews |
 | `bexe run <config>` | Launch the specified Basalt configuration directly |
 | `bexe run <config> -- --port 9000` | Forward extra arguments unchanged to `basalt serve` |
+| `bexe init [--basalt-root <path>] [--local] [--force]` | Create a `bexe.toml` file (user config dir by default, or `./bexe.toml` with `--local`) and run a pre-flight check |
 | `bexe --config <path> ...` | Use a specific `bexe.toml` file (global option) |
 
 For `bexe run`, relative configuration paths are searched in the current
@@ -146,9 +163,15 @@ assuming a local allocation decision.
 
 ## Configuration
 
-Bexe reads `bexe.toml` from the current directory, then tries
-`bexe/bexe.toml` if the first file is absent. Use
-`bexe --config /path/to/bexe.toml list` to select a file explicitly.
+Bexe looks for configuration in the following order:
+
+1. `--config <path>`
+2. `./bexe.toml`
+3. `./bexe/bexe.toml`
+4. User config directory (`$XDG_CONFIG_HOME/bexe/bexe.toml`, defaulting to `~/.config/bexe/bexe.toml` on Linux/macOS, or `%APPDATA%\bexe\bexe.toml` on Windows)
+5. Zero-config fallback when `bin/basalt` (`bin/basalt.exe` on Windows) exists in the current directory
+
+Use `bexe --config /path/to/bexe.toml list` to select a file explicitly.
 
 Relative `basalt_root` paths start at the TOML file's directory (default
 `..`). Relative executable, configuration and key file paths start at

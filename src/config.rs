@@ -23,6 +23,23 @@ pub enum ConfigError {
     Invalid { path: String, message: String },
     #[error("invalid discovery pattern {pattern}: {message}")]
     Pattern { pattern: String, message: String },
+    #[error(
+        "no bexe.toml found (checked {}). Run 'bexe init' to configure Bexe, or run 'bexe' inside your Basalt directory.",
+        format_searched_paths(.searched)
+    )]
+    MissingConfig { searched: Vec<PathBuf> },
+}
+
+fn format_searched_paths(searched: &[PathBuf]) -> String {
+    if searched.is_empty() {
+        "no default paths".to_owned()
+    } else {
+        searched
+            .iter()
+            .map(|path| path.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
 }
 
 impl ConfigError {
@@ -99,6 +116,19 @@ impl BexeConfig {
         let base = absolute.parent().unwrap_or_else(|| Path::new("."));
         config.resolve(base);
         Ok(config)
+    }
+
+    /// Builds a default configuration rooted at `root` without requiring a
+    /// `bexe.toml` file.
+    pub fn for_basalt_root(root: impl AsRef<Path>) -> Self {
+        let root = root.as_ref();
+        let base = std::path::absolute(root).unwrap_or_else(|_| root.to_path_buf());
+        let mut config = Self {
+            basalt_root: PathBuf::from("."),
+            ..Self::default()
+        };
+        config.resolve(&base);
+        config
     }
 
     fn resolve(&mut self, base: &Path) {
@@ -195,6 +225,17 @@ impl DiscoveredConfig {
     }
 }
 
+/// Returns whether `dir` appears to be a Basalt root containing the
+/// platform's Basalt executable.
+pub fn has_basalt_executable(dir: &Path) -> bool {
+    dir.join(if cfg!(windows) {
+        "bin/basalt.exe"
+    } else {
+        "bin/basalt"
+    })
+    .is_file()
+}
+
 /// Discovers Basalt JSON files matching the configured pattern. A malformed
 /// file produces an `Invalid` entry and does not stop the other files.
 pub fn discover(config: &BexeConfig) -> Result<Vec<DiscoveredConfig>, ConfigError> {
@@ -288,13 +329,13 @@ fn preview_from_value(value: &Value, path: &Path) -> Result<ConfigPreview, Confi
     let root = value
         .as_object()
         .ok_or_else(|| ConfigError::invalid(path, "expected a JSON object"))?;
-    if let Some(version) = root.get("version") {
-        if version.as_u64() != Some(2) {
-            return Err(ConfigError::invalid(
-                path,
-                "Basalt configuration version must be 2",
-            ));
-        }
+    if let Some(version) = root.get("version")
+        && version.as_u64() != Some(2)
+    {
+        return Err(ConfigError::invalid(
+            path,
+            "Basalt configuration version must be 2",
+        ));
     }
     for key in root.keys() {
         if !matches!(key.as_str(), "version" | "server" | "engine" | "models") {
@@ -527,5 +568,64 @@ rex = "never"
         assert!(is_totals_file(Path::new("basalt_config.totals.json")));
         assert!(!is_totals_file(Path::new("basalt_config.model.json")));
         assert!(!is_totals_file(Path::new("basalt_config.totalsmith.json")));
+    }
+
+    #[test]
+    fn has_basalt_executable_checks_platform_binary() {
+        let temporary = tempdir().unwrap();
+        let root = temporary.path();
+        assert!(!has_basalt_executable(root));
+
+        let exe = root.join(if cfg!(windows) {
+            "bin/basalt.exe"
+        } else {
+            "bin/basalt"
+        });
+        write(&exe, b"");
+        assert!(has_basalt_executable(root));
+
+        // A directory at the binary path does not count as an executable file.
+        let dir_root = tempdir().unwrap();
+        fs::create_dir_all(dir_root.path().join(if cfg!(windows) {
+            "bin/basalt.exe"
+        } else {
+            "bin/basalt"
+        }))
+        .unwrap();
+        assert!(!has_basalt_executable(dir_root.path()));
+    }
+
+    #[test]
+    fn for_basalt_root_resolves_default_paths_against_root() {
+        let temporary = tempdir().unwrap();
+        let root = temporary.path().join("basalt root");
+        fs::create_dir_all(&root).unwrap();
+        let config = BexeConfig::for_basalt_root(&root);
+        let expected_exe = if cfg!(windows) {
+            "bin/basalt.exe"
+        } else {
+            "bin/basalt"
+        };
+        assert_eq!(config.basalt_root, root);
+        assert_eq!(config.basalt_exe, root.join(expected_exe));
+        assert_eq!(config.default_config, root.join("basalt_config.json"));
+        assert_eq!(config.config_dir, root);
+        assert_eq!(config.config_pattern, "basalt_config*.json");
+        assert_eq!(config.api_key_file, root.join(".api-key"));
+        assert_eq!(config.python, None);
+        assert_eq!(config.rex, RexMode::Auto);
+    }
+
+    #[test]
+    fn missing_config_error_formats_searched_paths() {
+        let empty = ConfigError::MissingConfig { searched: vec![] }.to_string();
+        assert!(empty.contains("checked no default paths"));
+        assert!(empty.contains("bexe init"));
+
+        let listed = ConfigError::MissingConfig {
+            searched: vec![PathBuf::from("/a/bexe.toml"), PathBuf::from("/b/bexe.toml")],
+        }
+        .to_string();
+        assert!(listed.contains("checked /a/bexe.toml, /b/bexe.toml"));
     }
 }

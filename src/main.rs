@@ -1,4 +1,6 @@
-use bexe::config::{BexeConfig, ConfigError, DiscoveredConfig, discover, read_basalt_config};
+use bexe::config::{
+    BexeConfig, ConfigError, DiscoveredConfig, discover, has_basalt_executable, read_basalt_config,
+};
 use bexe::integration::rex::{RexEnv, RexReporter};
 use bexe::launcher;
 use bexe::platform;
@@ -6,7 +8,8 @@ use bexe::tui;
 use clap::{Parser, Subcommand};
 use std::error::Error;
 use std::ffi::OsString;
-use std::io::{self, IsTerminal};
+use std::fs;
+use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -38,6 +41,18 @@ enum Command {
         #[arg(last = true)]
         forwarded: Vec<OsString>,
     },
+    /// Create a bexe.toml configuration file.
+    Init {
+        /// Path to the Basalt root directory (containing bin/basalt).
+        #[arg(long)]
+        basalt_root: Option<PathBuf>,
+        /// Write ./bexe.toml in the current directory instead of the user config directory.
+        #[arg(long)]
+        local: bool,
+        /// Overwrite an existing bexe.toml file.
+        #[arg(long)]
+        force: bool,
+    },
 }
 
 fn main() -> ExitCode {
@@ -61,6 +76,14 @@ fn run(cli: Cli) -> Result<ExitCode, Box<dyn Error>> {
             basalt_config,
             forwarded,
         }) => run_direct(cli.config, basalt_config, forwarded),
+        Some(Command::Init {
+            basalt_root,
+            local,
+            force,
+        }) => {
+            init(basalt_root, local, force)?;
+            Ok(ExitCode::SUCCESS)
+        }
         None => interactive(cli.config),
     }
 }
@@ -101,8 +124,209 @@ fn list(config_path: Option<PathBuf>) -> Result<(), ConfigError> {
 }
 
 fn load_config(config_path: Option<PathBuf>) -> Result<BexeConfig, ConfigError> {
-    let raw_path = config_path.unwrap_or_else(default_config_path);
-    BexeConfig::load(raw_path)
+    if let Some(path) = config_path {
+        return BexeConfig::load(path);
+    }
+    let cwd = std::env::current_dir().map_err(|source| ConfigError::Read {
+        path: ".".to_owned(),
+        source,
+    })?;
+    resolve_config(&cwd, platform::user_config_path())
+}
+
+fn resolve_config(cwd: &Path, user_config: Option<PathBuf>) -> Result<BexeConfig, ConfigError> {
+    let mut searched = vec![cwd.join("bexe.toml"), cwd.join("bexe").join("bexe.toml")];
+    if let Some(user_path) = user_config {
+        searched.push(user_path);
+    }
+    for candidate in &searched {
+        if candidate.is_file() {
+            return BexeConfig::load(candidate);
+        }
+    }
+    if has_basalt_executable(cwd) {
+        return Ok(BexeConfig::for_basalt_root(cwd));
+    }
+    Err(ConfigError::MissingConfig { searched })
+}
+
+fn init(basalt_root: Option<PathBuf>, local: bool, force: bool) -> Result<(), Box<dyn Error>> {
+    let cwd = std::env::current_dir()?;
+    let target = init_target_path(&cwd, local, platform::user_config_path());
+    let interactive = io::stdin().is_terminal() && io::stdout().is_terminal();
+    let mut stdin = io::stdin().lock();
+    let mut stdout = io::stdout();
+    init_config_at(
+        &cwd,
+        &target,
+        basalt_root,
+        force,
+        interactive,
+        &mut stdin,
+        &mut stdout,
+    )?;
+    Ok(())
+}
+
+fn init_target_path(cwd: &Path, local: bool, user_config: Option<PathBuf>) -> PathBuf {
+    if local {
+        cwd.join("bexe.toml")
+    } else {
+        user_config.unwrap_or_else(|| cwd.join("bexe.toml"))
+    }
+}
+
+fn detect_basalt_root(cwd: &Path) -> Option<PathBuf> {
+    [cwd.to_path_buf(), cwd.join(".."), cwd.join("../basalt")]
+        .into_iter()
+        .find(|candidate| has_basalt_executable(candidate))
+}
+
+fn init_config_at(
+    cwd: &Path,
+    target: &Path,
+    basalt_root: Option<PathBuf>,
+    force: bool,
+    interactive: bool,
+    input: &mut impl BufRead,
+    output: &mut impl Write,
+) -> Result<BexeConfig, Box<dyn Error>> {
+    if target.exists() && !force {
+        return Err(format!(
+            "{} already exists; pass --force to overwrite",
+            target.display()
+        )
+        .into());
+    }
+
+    let chosen_root = match basalt_root {
+        Some(path) => path,
+        None => {
+            let detected = detect_basalt_root(cwd);
+            if !interactive {
+                return Err(
+                    "Basalt root is required in non-interactive mode; pass --basalt-root <path>"
+                        .into(),
+                );
+            }
+            match &detected {
+                Some(path) => write!(output, "Path to Basalt root [{}]: ", path.display())?,
+                None => write!(output, "Path to Basalt root: ")?,
+            }
+            output.flush()?;
+            let mut line = String::new();
+            input.read_line(&mut line)?;
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                detected.ok_or("Basalt root is required; pass --basalt-root <path>")?
+            } else {
+                PathBuf::from(trimmed)
+            }
+        }
+    };
+
+    let rooted = if chosen_root.is_absolute() {
+        chosen_root
+    } else {
+        cwd.join(chosen_root)
+    };
+    let abs_root = std::path::absolute(&rooted).unwrap_or(rooted);
+    let quoted_root = serde_json::to_string(abs_root.to_string_lossy().as_ref())?;
+    let contents = format!(
+        "\
+# Bexe configuration. Paths below (other than basalt_root) are relative to basalt_root.\n\
+basalt_root = {quoted_root}\n\
+\n\
+# Leave basalt_exe unset to use bin/basalt on Unix or bin/basalt.exe on Windows.\n\
+# basalt_exe = \"bin/basalt\"\n\
+config_dir = \".\"\n\
+config_pattern = \"basalt_config*.json\"\n\
+api_key_file = \".api-key\"\n\
+\n\
+# Basalt selects its own Python environment unless overridden.\n\
+# python = \"python3\"\n\
+rex = \"auto\"\n"
+    );
+
+    if let Some(parent) = target.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(target, contents)?;
+
+    let loaded = BexeConfig::load(target)?;
+    write_preflight_summary(target, &loaded, output)?;
+    Ok(loaded)
+}
+
+fn write_preflight_summary(
+    target: &Path,
+    config: &BexeConfig,
+    output: &mut impl Write,
+) -> io::Result<()> {
+    writeln!(output, "Created {}", target.display())?;
+    if config.basalt_exe.is_file() {
+        writeln!(output, "  basalt_exe: ok ({})", config.basalt_exe.display())?;
+    } else {
+        writeln!(
+            output,
+            "  basalt_exe: warning - missing at {}",
+            config.basalt_exe.display()
+        )?;
+    }
+    match discover(config) {
+        Ok(entries) => {
+            if entries.is_empty() {
+                writeln!(
+                    output,
+                    "  configs: warning - 0 files matching {} in {}",
+                    config.config_pattern,
+                    config.config_dir.display()
+                )?;
+            } else {
+                let valid = entries.iter().filter(|e| e.preview().is_some()).count();
+                let invalid = entries.len() - valid;
+                if invalid == 0 {
+                    writeln!(output, "  configs: ok ({} found)", entries.len())?;
+                } else {
+                    writeln!(
+                        output,
+                        "  configs: ok ({} found: {valid} valid, {invalid} invalid)",
+                        entries.len()
+                    )?;
+                }
+            }
+        }
+        Err(error) => {
+            writeln!(output, "  configs: warning - failed to discover ({error})")?;
+        }
+    }
+    if config.api_key_file.is_file() {
+        writeln!(
+            output,
+            "  api_key_file: ok ({})",
+            config.api_key_file.display()
+        )?;
+    } else {
+        #[cfg(unix)]
+        writeln!(
+            output,
+            "  api_key_file: note - missing at {}; put your API key on the first line (chmod 600)",
+            config.api_key_file.display()
+        )?;
+        #[cfg(not(unix))]
+        writeln!(
+            output,
+            "  api_key_file: note - missing at {}; put your API key on the first line",
+            config.api_key_file.display()
+        )?;
+    }
+    writeln!(
+        output,
+        "Run 'bexe' to open the picker or 'bexe list' to inspect configurations."
+    )?;
+    Ok(())
 }
 
 fn load(config_path: Option<PathBuf>) -> Result<(BexeConfig, Vec<DiscoveredConfig>), ConfigError> {
@@ -154,16 +378,6 @@ fn print_entries(entries: &[DiscoveredConfig]) {
             );
         }
     }
-}
-
-fn default_config_path() -> PathBuf {
-    let local = PathBuf::from("bexe.toml");
-    if local.is_file() {
-        return local;
-    }
-    // Also check a `bexe/` subdirectory when invoked from the Basalt root.
-    let nested = PathBuf::from("bexe").join("bexe.toml");
-    if nested.is_file() { nested } else { local }
 }
 
 fn available(value: &Option<String>) -> &str {
@@ -224,5 +438,255 @@ mod tests {
                 OsString::from("other.json"),
             ]
         );
+    }
+
+    #[test]
+    fn parses_init_subcommand_flags() {
+        let cli = Cli::try_parse_from(["bexe", "init"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Init {
+                basalt_root: None,
+                local: false,
+                force: false,
+            })
+        ));
+
+        let cli = Cli::try_parse_from([
+            "bexe",
+            "init",
+            "--basalt-root",
+            "/opt/basalt",
+            "--local",
+            "--force",
+        ])
+        .unwrap();
+        let Some(Command::Init {
+            basalt_root,
+            local,
+            force,
+        }) = cli.command
+        else {
+            panic!("expected init subcommand");
+        };
+        assert_eq!(basalt_root, Some(PathBuf::from("/opt/basalt")));
+        assert!(local);
+        assert!(force);
+    }
+
+    fn write_file(path: &Path, contents: impl AsRef<[u8]>) {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(path, contents).unwrap();
+    }
+
+    fn basalt_exe_rel() -> &'static str {
+        if cfg!(windows) {
+            "bin/basalt.exe"
+        } else {
+            "bin/basalt"
+        }
+    }
+
+    #[test]
+    fn cascading_config_resolution_follows_precedence_and_zero_config() {
+        let temp = tempfile::tempdir().unwrap();
+        let cwd = temp.path().join("workspace");
+        fs::create_dir_all(&cwd).unwrap();
+
+        let explicit_dir = temp.path().join("explicit_root");
+        let explicit_cfg = temp.path().join("explicit.toml");
+        write_file(
+            &explicit_cfg,
+            format!(
+                "basalt_root = {}\n",
+                serde_json::to_string(explicit_dir.to_string_lossy().as_ref()).unwrap()
+            ),
+        );
+
+        let global_dir = temp.path().join("global_root");
+        let global_cfg = temp.path().join("user/bexe/bexe.toml");
+        write_file(
+            &global_cfg,
+            format!(
+                "basalt_root = {}\n",
+                serde_json::to_string(global_dir.to_string_lossy().as_ref()).unwrap()
+            ),
+        );
+
+        let nested_dir = temp.path().join("nested_root");
+        let nested_cfg = cwd.join("bexe/bexe.toml");
+
+        let local_dir = temp.path().join("local_root");
+        let local_cfg = cwd.join("bexe.toml");
+
+        // 1. Explicit --config wins over everything else.
+        let loaded = load_config(Some(explicit_cfg.clone())).unwrap();
+        assert_eq!(loaded.basalt_root, explicit_dir);
+
+        // 2. Global user config is used when no local/nested config exists (even if cwd has bin/basalt).
+        write_file(&cwd.join(basalt_exe_rel()), b"");
+        let loaded = resolve_config(&cwd, Some(global_cfg.clone())).unwrap();
+        assert_eq!(loaded.basalt_root, global_dir);
+
+        // 3. Nested <cwd>/bexe/bexe.toml takes precedence over global user config.
+        write_file(
+            &nested_cfg,
+            format!(
+                "basalt_root = {}\n",
+                serde_json::to_string(nested_dir.to_string_lossy().as_ref()).unwrap()
+            ),
+        );
+        let loaded = resolve_config(&cwd, Some(global_cfg.clone())).unwrap();
+        assert_eq!(loaded.basalt_root, nested_dir);
+
+        // 4. Local <cwd>/bexe.toml takes precedence over nested and global.
+        write_file(
+            &local_cfg,
+            format!(
+                "basalt_root = {}\n",
+                serde_json::to_string(local_dir.to_string_lossy().as_ref()).unwrap()
+            ),
+        );
+        let loaded = resolve_config(&cwd, Some(global_cfg.clone())).unwrap();
+        assert_eq!(loaded.basalt_root, local_dir);
+
+        // 5. Zero-config fallback when no config files exist and cwd contains bin/basalt.
+        fs::remove_file(&local_cfg).unwrap();
+        fs::remove_file(&nested_cfg).unwrap();
+        let loaded = resolve_config(&cwd, Some(temp.path().join("missing/bexe.toml"))).unwrap();
+        assert_eq!(loaded.basalt_root, cwd);
+        assert_eq!(loaded.basalt_exe, cwd.join(basalt_exe_rel()));
+
+        // 6. MissingConfig error when neither config files nor bin/basalt exist.
+        fs::remove_file(cwd.join(basalt_exe_rel())).unwrap();
+        let missing_user = temp.path().join("missing/bexe.toml");
+        let err = resolve_config(&cwd, Some(missing_user.clone())).unwrap_err();
+        match &err {
+            ConfigError::MissingConfig { searched } => {
+                assert_eq!(searched, &vec![local_cfg, nested_cfg, missing_user]);
+            }
+            other => panic!("expected MissingConfig, got {other:?}"),
+        }
+        assert!(err.to_string().contains("bexe init"));
+    }
+
+    #[test]
+    fn init_creates_config_respects_force_and_reports_preflight() {
+        let temp = tempfile::tempdir().unwrap();
+        let cwd = temp.path().join("cwd");
+        fs::create_dir_all(&cwd).unwrap();
+
+        let basalt_root = temp.path().join("basalt \"app\"");
+        write_file(&basalt_root.join(basalt_exe_rel()), b"");
+        write_file(
+            &basalt_root.join("basalt_config.json"),
+            r#"{"version":2,"models":[{"model":"m.basalt"}]}"#,
+        );
+        write_file(&basalt_root.join(".api-key"), "secret-token\n");
+
+        // Target path helper handles --local vs user config path.
+        let user_target = temp.path().join("config/bexe/bexe.toml");
+        assert_eq!(
+            init_target_path(&cwd, false, Some(user_target.clone())),
+            user_target
+        );
+        assert_eq!(
+            init_target_path(&cwd, true, Some(user_target.clone())),
+            cwd.join("bexe.toml")
+        );
+        assert_eq!(init_target_path(&cwd, false, None), cwd.join("bexe.toml"));
+
+        // Non-interactive without --basalt-root fails cleanly.
+        let mut empty_in = io::Cursor::new(Vec::<u8>::new());
+        let mut out = Vec::new();
+        let err = init_config_at(
+            &cwd,
+            &user_target,
+            None,
+            false,
+            false,
+            &mut empty_in,
+            &mut out,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("--basalt-root"));
+        assert!(!user_target.exists());
+
+        // Non-interactive with --basalt-root writes valid TOML and prints pre-flight checks.
+        let mut out = Vec::new();
+        let loaded = init_config_at(
+            &cwd,
+            &user_target,
+            Some(basalt_root.clone()),
+            false,
+            false,
+            &mut empty_in,
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(loaded.basalt_root, basalt_root);
+        assert_eq!(loaded.basalt_exe, basalt_root.join(basalt_exe_rel()));
+        assert_eq!(loaded.config_dir, basalt_root);
+        assert_eq!(loaded.config_pattern, "basalt_config*.json");
+        assert_eq!(loaded.api_key_file, basalt_root.join(".api-key"));
+        let summary = String::from_utf8(out).unwrap();
+        assert!(summary.contains("Created "));
+        assert!(summary.contains("basalt_exe: ok"));
+        assert!(summary.contains("configs: ok (1 found)"));
+        assert!(summary.contains("api_key_file: ok"));
+
+        // Re-running without --force refuses to overwrite.
+        let mut out = Vec::new();
+        let err = init_config_at(
+            &cwd,
+            &user_target,
+            Some(basalt_root.clone()),
+            false,
+            false,
+            &mut empty_in,
+            &mut out,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("--force"));
+
+        // Re-running with --force and an empty basalt dir overwrites and warns about missing pieces.
+        let empty_root = temp.path().join("empty_basalt");
+        fs::create_dir_all(&empty_root).unwrap();
+        let mut out = Vec::new();
+        let reloaded = init_config_at(
+            &cwd,
+            &user_target,
+            Some(empty_root.clone()),
+            true,
+            false,
+            &mut empty_in,
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(reloaded.basalt_root, empty_root);
+        let summary = String::from_utf8(out).unwrap();
+        assert!(summary.contains("basalt_exe: warning"));
+        assert!(summary.contains("configs: warning"));
+        assert!(summary.contains("api_key_file: note"));
+    }
+
+    #[test]
+    fn init_interactive_uses_detected_default_on_empty_line() {
+        let temp = tempfile::tempdir().unwrap();
+        let basalt_root = temp.path().join("basalt");
+        let cwd = basalt_root.join("subdir");
+        fs::create_dir_all(&cwd).unwrap();
+        write_file(&basalt_root.join(basalt_exe_rel()), b"");
+
+        let target = cwd.join("bexe.toml");
+        let mut input = io::Cursor::new(b"\n".to_vec());
+        let mut output = Vec::new();
+        let loaded =
+            init_config_at(&cwd, &target, None, false, true, &mut input, &mut output).unwrap();
+        assert_eq!(loaded.basalt_root, basalt_root);
+        let prompt = String::from_utf8(output).unwrap();
+        assert!(prompt.contains("Path to Basalt root ["));
     }
 }
