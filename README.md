@@ -202,4 +202,4 @@ metrics. See [the VHS recording guide](demo/README.md) for prerequisites.
 
 ## License
 
-[MIT](LICENSE)
+[MIT + NO CLAUDE License (MITNC-1.0)](LICENSE)

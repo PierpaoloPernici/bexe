@@ -3,7 +3,7 @@ name = "bexe"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
-license = "MIT"
+license-file = "LICENSE"
 description = "Terminal launcher and monitor for Basalt configurations"
 
 [dependencies]
