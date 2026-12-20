@@ -21,12 +21,14 @@ enum Panel {
     #[default]
     Logs,
     Stats,
+    Hardware,
     Models,
 }
 
 struct View {
     background: contours::Background,
     snapshot: Snapshot,
+    hardware_state: history::State,
     elapsed: u64,
     status: Option<String>,
     offset: usize,
@@ -51,6 +53,7 @@ impl Default for View {
         Self {
             background: contours::Background::default(),
             snapshot: Snapshot::default(),
+            hardware_state: history::State::default(),
             elapsed: 0,
             status: None,
             offset: 0,
@@ -148,6 +151,8 @@ pub(super) fn run(
             log.ready
         };
         if let Some(sample) = monitor.as_ref().and_then(Monitor::latest) {
+            view.hardware_state
+                .record(sample.metrics.as_ref(), Instant::now());
             view.snapshot = sample;
             view.confirm_model_command();
         }
@@ -353,11 +358,13 @@ impl View {
                 let reverse = key.code == KeyCode::BackTab;
                 self.panel = match (self.panel, reverse) {
                     (Panel::Logs, false) => Panel::Stats,
-                    (Panel::Stats, false) => Panel::Models,
+                    (Panel::Stats, false) => Panel::Hardware,
+                    (Panel::Hardware, false) => Panel::Models,
                     (Panel::Models, false) => Panel::Logs,
                     (Panel::Logs, true) => Panel::Models,
                     (Panel::Stats, true) => Panel::Logs,
-                    (Panel::Models, true) => Panel::Stats,
+                    (Panel::Models, true) => Panel::Hardware,
+                    (Panel::Hardware, true) => Panel::Stats,
                 };
                 None
             }
@@ -367,12 +374,27 @@ impl View {
             }
             KeyCode::Char('l' | 'L') if press && plain && self.status.is_none() => {
                 self.panel = match self.panel {
-                    Panel::Models | Panel::Stats => Panel::Logs,
+                    Panel::Hardware | Panel::Models | Panel::Stats => Panel::Logs,
                     Panel::Logs => Panel::Stats,
                 };
                 None
             }
             _ if self.panel == Panel::Models => self.navigate_models(key),
+            _ if self.panel == Panel::Hardware => {
+                if press
+                    && plain
+                    && matches!(
+                        key.code,
+                        KeyCode::Up | KeyCode::Down | KeyCode::Left | KeyCode::Right
+                    )
+                {
+                    self.hardware_state.step(
+                        self.snapshot.metrics.as_ref(),
+                        matches!(key.code, KeyCode::Right | KeyCode::Down),
+                    );
+                }
+                None
+            }
             _ if self.panel == Panel::Stats => None,
             KeyCode::Up if press || key.kind == KeyEventKind::Repeat => {
                 self.offset = self.offset.saturating_add(1);
@@ -480,7 +502,7 @@ impl View {
 }
 
 fn number(n: Option<u64>) -> String {
-    n.map_or("—".into(), |n| n.to_string())
+    n.map_or("—".into(), grouped)
 }
 
 fn dashboard_model(snapshot: &Snapshot) -> String {
@@ -813,6 +835,7 @@ fn draw(frame: &mut Frame, preview: &ConfigPreview, view: &mut View, logs: &Logs
     let mut tabs = vec![Span::styled(" Logs ", tab(Panel::Logs))];
     if view.status.is_none() {
         tabs.push(Span::styled(" Stats ", tab(Panel::Stats)));
+        tabs.push(Span::styled(" Hardware ", tab(Panel::Hardware)));
         let count = snapshot.models.as_ref().map_or(0, Vec::len);
         tabs.push(Span::styled(
             if count > 0 {
@@ -869,6 +892,15 @@ fn draw(frame: &mut Frame, preview: &ConfigPreview, view: &mut View, logs: &Logs
             muted,
             selected_style,
             color,
+        );
+    } else if view.panel == Panel::Hardware {
+        hardware::draw(
+            frame,
+            body,
+            snapshot.metrics.as_ref(),
+            &view.hardware_state,
+            accent,
+            muted,
         );
     } else if view.panel == Panel::Stats {
         stats::draw(frame, body, snapshot.metrics.as_ref(), accent, muted);
@@ -1004,7 +1036,14 @@ fn draw(frame: &mut Frame, preview: &ConfigPreview, view: &mut View, logs: &Logs
                 }
                 hint
             }
-            Panel::Stats => vec![("Tab", "Models"), ("Shift+Tab", "Logs")],
+            Panel::Stats => vec![("Tab", "Hardware"), ("Shift+Tab", "Logs")],
+            Panel::Hardware => {
+                let mut hints = vec![("Tab", "Models"), ("Shift+Tab", "Stats")];
+                if current_gpus.is_some_and(|gpus| gpus.len() > 1) {
+                    hints.insert(0, ("←→", "GPU"));
+                }
+                hints
+            }
             Panel::Logs => vec![
                 ("Tab", "Stats"),
                 ("M", "Models"),
@@ -1203,6 +1242,7 @@ mod tests {
         let mut view = View::default();
         for (key, expected) in [
             (KeyCode::Tab, Panel::Stats),
+            (KeyCode::Tab, Panel::Hardware),
             (KeyCode::Tab, Panel::Models),
             (KeyCode::Tab, Panel::Logs),
             (KeyCode::BackTab, Panel::Models),
@@ -1412,6 +1452,8 @@ mod tests {
         view.offset = 7;
         view.navigate(KeyCode::Tab.into());
         view.navigate(KeyCode::Tab.into());
+        assert_eq!(view.panel, Panel::Hardware);
+        view.navigate(KeyCode::Tab.into());
         assert!(view.panel == Panel::Models);
         view.navigate(KeyCode::Tab.into());
         assert!(view.panel == Panel::Logs);
@@ -1521,7 +1563,7 @@ mod tests {
             "Ctrl+C",
         ];
         let mut baseline = None;
-        for panel in [Panel::Logs, Panel::Stats, Panel::Models] {
+        for panel in [Panel::Logs, Panel::Stats, Panel::Hardware, Panel::Models] {
             view.panel = panel;
             let rows = render_rows(&mut terminal, &preview, &mut view, &logs);
             let current = positions(&rows, &anchors);
@@ -1545,6 +1587,7 @@ mod tests {
                         .unwrap();
                     assert_eq!(content_y, tab_y + 2, "missing blank row above logs");
                 }
+                Panel::Hardware => assert!(rows[tab_y + 2].contains("GPU")),
                 Panel::Stats => {
                     let left = positions(&rows, &["DECODE", "TOKENS PER REQUEST"]);
                     assert!(left.iter().all(Option::is_some), "{left:?}");

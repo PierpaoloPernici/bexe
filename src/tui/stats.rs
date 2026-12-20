@@ -35,11 +35,27 @@ pub(super) fn draw(
     } else {
         accent
     };
+    let area = if area.height >= 18 && area.width >= 48 {
+        let rows = (area.height - 13).min(10);
+        let [top, _, table] = Layout::vertical([
+            Constraint::Fill(1),
+            Constraint::Length(1),
+            Constraint::Length(rows),
+        ])
+        .areas(area);
+        recent(
+            frame,
+            horizontal_margin(table),
+            &m.requests,
+            muted,
+            value_style,
+        );
+        top
+    } else {
+        area
+    };
     let (last, totals) = if area.width >= 98 && area.height >= 6 {
-        let [left_half, right_half] =
-            Layout::horizontal([Constraint::Percentage(50), Constraint::Min(0)]).areas(area);
-        let chart = horizontal_margin(left_half);
-        let right = horizontal_margin(right_half);
+        let [chart, right] = halves(area);
         let [last, totals] = Layout::horizontal([Constraint::Fill(1); 2])
             .spacing(3)
             .areas::<2>(right);
@@ -58,7 +74,7 @@ pub(super) fn draw(
             .into()
     };
 
-    let count = |n: Option<u64>| n.map(|v| v.to_string());
+    let count = |n: Option<u64>| n.map(super::grouped);
     let speed = |v: Option<f64>| v.map(|v| format!("{v:.1} tok/s"));
     let seconds = |v: Option<f64>| v.map(|v| format!("{:.2} s", v / 1000.));
     let r = m.requests.first();
@@ -129,6 +145,69 @@ pub(super) fn draw(
     );
 }
 
+fn halves(area: Rect) -> [Rect; 2] {
+    Layout::horizontal([Constraint::Percentage(50), Constraint::Min(0)])
+        .areas::<2>(area)
+        .map(horizontal_margin)
+}
+
+fn recent(frame: &mut Frame, area: Rect, requests: &[Request], muted: Style, value: Style) {
+    use ratatui::widgets::{Row, Table};
+    let [title, body] = Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).areas(area);
+    frame.render_widget(Line::styled("RECENT REQUESTS   Newest first", muted), title);
+    if requests.is_empty() {
+        frame.render_widget(Line::styled("No requests yet", muted), body);
+        return;
+    }
+    let columns = if area.width >= 90 {
+        6
+    } else if area.width >= 68 {
+        4
+    } else {
+        3
+    };
+    let header = Row::new(
+        [
+            "Prompt",
+            "Generated",
+            "Decode",
+            "Reused",
+            "Read time",
+            "Prefill",
+        ]
+        .into_iter()
+        .take(columns),
+    )
+    .style(muted);
+    let count = |v: Option<u64>| v.map_or_else(|| "—".into(), grouped);
+    let speed = |v: Option<f64>| v.map_or_else(|| "—".into(), |v| format!("{v:.1} tok/s"));
+    let rows = requests
+        .iter()
+        .take(body.height.saturating_sub(1) as usize)
+        .map(|r| {
+            Row::new(
+                [
+                    count(r.prompt_tokens),
+                    count(r.output_tokens),
+                    speed(r.decode_tok_s),
+                    count(r.reused),
+                    r.prompt_ms
+                        .map_or_else(|| "—".into(), |ms| format!("{:.2} s", ms / 1000.)),
+                    speed(rate(read(r.prompt_tokens, r.reused), r.prompt_ms)),
+                ]
+                .into_iter()
+                .take(columns),
+            )
+            .style(value)
+        });
+    frame.render_widget(
+        Table::new(rows, vec![Constraint::Fill(1); columns])
+            .header(header)
+            .column_spacing(1),
+        body,
+    );
+}
+
 fn bars(frame: &mut Frame, area: Rect, requests: &[Request], accent: Style, muted: Style) {
     let samples: Vec<_> = requests
         .iter()
@@ -160,6 +239,8 @@ fn bars(frame: &mut Frame, area: Rect, requests: &[Request], accent: Style, mute
         let peak = max_tokens.max(1);
         let height = area.height.saturating_sub(5);
         let width = area.width as usize;
+        let bar_width = (width / samples.len()).saturating_sub(1).min(7);
+        let intervals = samples.len().saturating_sub(1).max(1);
         for y in (1..=height).rev() {
             let generated = if accent.fg.is_some() {
                 accent.fg(theme::heat(0.48 + 0.52 * y as f64 / height as f64))
@@ -168,7 +249,8 @@ fn bars(frame: &mut Frame, area: Rect, requests: &[Request], accent: Style, mute
             };
             let mut line = Line::default();
             for (i, sample) in samples.iter().enumerate() {
-                let w = (i + 1) * width / samples.len() - i * width / samples.len() - 1;
+                let start = i * (width - bar_width) / intervals;
+                let gap = start.saturating_sub(line.width());
                 let scale = |n: u64| (n as u128 * height as u128).div_ceil(peak as u128);
                 let (glyph, style) = match sample {
                     Some((p, g)) if *g == 0 && scale(*p) >= y as u128 => ("⢕", muted),
@@ -182,7 +264,10 @@ fn bars(frame: &mut Frame, area: Rect, requests: &[Request], accent: Style, mute
                     None if y == 1 => ("─", muted),
                     _ => (" ", muted),
                 };
-                line.push_span(Span::styled(glyph.repeat(w) + " ", style));
+                line.push_span(Span::styled(
+                    " ".repeat(gap) + &glyph.repeat(bar_width),
+                    style,
+                ));
             }
             lines.push(line);
         }
@@ -190,7 +275,7 @@ fn bars(frame: &mut Frame, area: Rect, requests: &[Request], accent: Style, mute
             format!(
                 "Oldest{:^w$}Latest",
                 if max_tokens > 0 {
-                    format!("Peak {max_tokens}")
+                    format!("Peak {}", super::grouped(max_tokens))
                 } else {
                     String::new()
                 },
@@ -206,6 +291,25 @@ fn bars(frame: &mut Frame, area: Rect, requests: &[Request], accent: Style, mute
 mod tests {
     use super::*;
     use ratatui::backend::TestBackend;
+
+    #[test]
+    fn recent_table_follows_chart_and_groups_counts() {
+        let m:Metrics=serde_json::from_str(r#"{"requests":[{"prompt_tokens":14151,"reused":0,"output_tokens":32}],"totals":{"requests":1234567}}"#).unwrap();
+        let mut t = Terminal::new(TestBackend::new(144, 22)).unwrap();
+        t.draw(|f| draw(f, f.area(), Some(&m), Style::default(), Style::default()))
+            .unwrap();
+        let text: String = t
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(text.contains("1,234,567"));
+        let (chart, table) = text.split_once("RECENT REQUESTS").unwrap();
+        assert!(chart.contains("Peak 14,183") && chart.contains("Latest"));
+        assert!(table.contains("14,151") && table.contains("Generated"));
+    }
 
     #[test]
     fn read_rate_excludes_cached_tokens_and_requires_timing() {
@@ -236,6 +340,23 @@ mod tests {
                 assert!(buf.content().iter().all(|c| c.fg == Color::Reset));
             }
         }
+    }
+
+    #[test]
+    fn sparse_bars_stay_narrow_and_span_the_chart() {
+        let request = r#"{"prompt_tokens":0,"reused":0,"output_tokens":10}"#;
+        let requests: Vec<Request> = (0..4)
+            .map(|_| serde_json::from_str(request).unwrap())
+            .collect();
+        let mut terminal = Terminal::new(TestBackend::new(70, 12)).unwrap();
+        terminal
+            .draw(|f| bars(f, f.area(), &requests, Style::default(), Style::default()))
+            .unwrap();
+        let row: String = (0..70)
+            .map(|x| terminal.backend().buffer()[(x, 10)].symbol())
+            .collect();
+        assert!(row.starts_with('█') && row.ends_with('█'));
+        assert_eq!(row.split_whitespace().collect::<Vec<_>>(), ["███████"; 4]);
     }
 
     #[test]

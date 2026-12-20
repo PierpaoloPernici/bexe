@@ -92,18 +92,52 @@ pub(super) fn draw(
                 column.width.saturating_sub(4),
                 column.height - 6,
             );
-            chart(frame, plot, history, accent.fg.unwrap_or(Color::Reset));
+            let samples = &history[history.len().saturating_sub(60)..];
+            if let Some(peak) = samples.iter().flatten().copied().reduce(f64::max) {
+                let top = (peak * 1.05).ceil().max(1.);
+                let label = if top >= 1000. {
+                    format!("{:.1}k", top / 1000.)
+                } else {
+                    format!("{top:.0}")
+                };
+                if plot.width as usize > label.len() + 8 {
+                    let width = label.len() as u16;
+                    frame.render_widget(
+                        Line::styled(label, muted),
+                        Rect::new(plot.right() - width, plot.y, width, 1),
+                    );
+                    chart(
+                        frame,
+                        Rect {
+                            width: plot.width - width - 1,
+                            ..plot
+                        },
+                        samples,
+                        top,
+                        accent,
+                    );
+                } else {
+                    chart(frame, plot, samples, top, accent);
+                }
+            }
         }
     }
 }
 
-fn chart(frame: &mut Frame, area: Rect, history: &[Option<f64>], color: Color) {
+pub(super) fn chart(
+    frame: &mut Frame,
+    area: Rect,
+    history: &[Option<f64>],
+    maximum: f64,
+    accent: Style,
+) {
+    let color = accent.fg.unwrap_or(Color::Reset);
     use ratatui::widgets::canvas::{Canvas, Line as Segment};
     let samples = &history[history.len().saturating_sub(60)..];
     if samples.is_empty() || area.width < 2 {
         return;
     }
-    let peak = samples.iter().flatten().copied().fold(1., f64::max);
+
     let graph = Canvas::default()
         .background_color(if color == Color::Reset {
             Color::Reset
@@ -111,7 +145,7 @@ fn chart(frame: &mut Frame, area: Rect, history: &[Option<f64>], color: Color) {
             theme::BG
         })
         .x_bounds([0., 59.])
-        .y_bounds([0., peak * 1.05])
+        .y_bounds([0., maximum.max(1.)])
         .paint(|ctx| {
             let mut last = None;
             for (i, sample) in samples.iter().enumerate() {
@@ -158,7 +192,7 @@ mod tests {
         let mut history = [Some(0.); 60];
         history[15] = Some(100.);
         history[20..40].fill(None);
-        t.draw(|f| chart(f, f.area(), &history, Color::Red))
+        t.draw(|f| chart(f, f.area(), &history, 105., Style::default().fg(Color::Red)))
             .unwrap();
         let buf = t.backend().buffer();
         assert!(buf.content()[..60].iter().any(|c| c.symbol() != " "));
@@ -167,7 +201,7 @@ mod tests {
         for y in 0..5 {
             assert_eq!(buf[(30, y)].symbol(), " ");
         }
-        t.draw(|f| chart(f, f.area(), &history, Color::Reset))
+        t.draw(|f| chart(f, f.area(), &history, 105., Style::default()))
             .unwrap();
         assert!(
             t.backend()

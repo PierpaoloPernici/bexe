@@ -23,6 +23,7 @@ pub struct Metrics {
     pub totals: Totals,
     pub best: Best,
     pub hardware: Option<Hardware>,
+    pub hardware_static: Option<HardwareStatic>,
 }
 
 #[derive(Default, Deserialize)]
@@ -40,6 +41,10 @@ pub struct Live {
 #[serde(default)]
 pub struct Engine {
     pub model: Option<String>,
+    pub version: Option<String>,
+    pub commit: Option<String>,
+    pub gpu_weight_bytes: Option<u64>,
+    pub host_weight_bytes: Option<u64>,
 }
 
 #[derive(Default, Deserialize)]
@@ -146,13 +151,48 @@ pub struct Totals {
     pub decode_ms: Option<f64>,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
+#[serde(default)]
 pub struct Hardware {
     pub gpus: Option<Vec<Gpu>>,
+    pub cpu: Option<f64>,
+    pub ram_used: Option<u64>,
+    pub ram_total: Option<u64>,
+    pub disk_read_mb: Option<f64>,
+    pub ram_parts: Option<RamParts>,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
+#[serde(default)]
+pub struct RamParts {
+    pub experts: Option<u64>,
+    pub page_cache: Option<u64>,
+    pub other: Option<u64>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+pub struct HardwareStatic {
+    pub gpus: Option<Vec<StaticGpu>>,
+    pub cpu_name: Option<String>,
+    pub cores: Option<u64>,
+    pub threads: Option<u64>,
+    pub driver: Option<String>,
+    pub cuda: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+pub struct StaticGpu {
+    pub index: Option<u64>,
+    pub name: Option<String>,
+    pub bus: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
 pub struct Gpu {
+    pub index: Option<u64>,
     pub name: Option<String>,
     pub util: Option<f64>,
     pub temp: Option<f64>,
@@ -160,6 +200,14 @@ pub struct Gpu {
     pub power_limit: Option<f64>,
     pub mem_used: Option<u64>,
     pub mem_total: Option<u64>,
+    pub pcie_gen: Option<u64>,
+    pub pcie_gen_max: Option<u64>,
+    pub pcie_width: Option<u64>,
+    pub pcie_rx_mb: Option<f64>,
+    pub pcie_tx_mb: Option<f64>,
+    pub sm_clock: Option<u64>,
+    pub mem_clock: Option<u64>,
+    pub throttle: Option<String>,
 }
 
 #[derive(Default)]

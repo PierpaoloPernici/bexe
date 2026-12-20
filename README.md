@@ -77,7 +77,7 @@ directory, then `config_dir`, then `basalt_root`. Absolute paths work directly.
 
 ## Dashboard and controls
 
-During a session, the dashboard renders loading progress and active model status from `/health`, live decode and prefill rates (labeling previous request values when idle), active/queued/total requests, per-device GPU and VRAM meters reported by `/metrics`, bounded colorized server logs, and a **Stats** panel with recent request counts, best rates, and totals. The **Models** panel lists every model reported by `/v1/models`, including single-model configurations, and shows live state, context, requests and loading errors. The top graphs, request summary, GPU panel and tab bar stay fixed across all tabs. Tab contents keep a blank row under the tab bar and symmetric one-character side margins; Stats uses the same 50/50 horizontal split as Decode/Prefill and the GPU panel, and Models uses the same split on wide terminals (compact vertical layout on narrow ones). Success confirmations expire, while errors stay available. Bexe respects `NO_COLOR`.
+During a session, the dashboard renders loading progress and active model status from `/health`, live decode and prefill rates (labeling previous request values when idle), active/queued/total requests, per-device GPU and VRAM meters reported by `/metrics`, bounded colorized server logs, and a **Stats** panel with a recent requests table, token counts, best rates, and totals. **Hardware** shows 60 seconds of per-device load, power and temperature, plus memory, clocks, PCIe traffic, system information and model weights. Missing samples leave gaps. The **Models** panel lists every model reported by `/v1/models`, including single-model configurations, and shows live state, context, requests and loading errors. The top graphs, request summary, GPU panel and tab bar stay fixed across all tabs. Tab contents keep a blank row under the tab bar and symmetric one-character side margins; Stats uses the same 50/50 horizontal split as Decode/Prefill and the GPU panel, and Models uses the same split on wide terminals (compact vertical layout on narrow ones). Success confirmations expire, while errors stay available. Bexe respects `NO_COLOR`.
 
 Bexe reads hardware data only from Basalt. Missing readings stay unavailable.
 
@@ -106,9 +106,10 @@ using the configured `basalt_exe` and `python`. The verdict appears in the previ
 
 | Key | Action |
 | --- | --- |
-| `Tab` / `Shift+Tab` | Cycle **Logs → Stats → Models → Logs**, in either direction |
+| `Tab` / `Shift+Tab` | Cycle **Logs → Stats → Hardware → Models → Logs**, in either direction |
+| Arrow keys in Hardware | Select the previous or next GPU |
 | `M` | Open **Models** directly |
-| `L` | Return to **Logs** from Models; toggles Logs and Stats elsewhere |
+| `L` | Return to **Logs** from Hardware or Models. It toggles Logs and Stats elsewhere |
 | `↑` / `↓` | Scroll logs, or select a model in Models without contacting the server |
 | `PgUp` / `PgDn` | Scroll logs or the selected model's details |
 | `Home` | Jump to the oldest retained log line |

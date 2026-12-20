@@ -1,5 +1,8 @@
 //! Ratatui rendering and the interactive picker event loop.
 mod contours;
+mod hardware;
+mod history;
+
 mod models;
 mod session;
 mod shortcuts;
@@ -25,6 +28,14 @@ use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Wra
 use ratatui::{Frame, Terminal};
 use std::ffi::OsString;
 use std::io::{self, IsTerminal};
+
+fn grouped(n: u64) -> String {
+    let mut digits = n.to_string();
+    for i in (1..digits.len()).rev().skip(2).step_by(3) {
+        digits.insert(i, ',');
+    }
+    digits
+}
 
 /// Runs a single supervised Basalt dashboard session and returns its exit code.
 pub fn run_session(
