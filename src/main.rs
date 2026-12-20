@@ -578,7 +578,7 @@ mod tests {
         let cwd = temp.path().join("cwd");
         fs::create_dir_all(&cwd).unwrap();
 
-        let basalt_root = temp.path().join("basalt \"app\"");
+        let basalt_root = temp.path().join("basalt app");
         write_file(&basalt_root.join(basalt_exe_rel()), b"");
         write_file(
             &basalt_root.join("basalt_config.json"),
