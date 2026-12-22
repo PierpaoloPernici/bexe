@@ -58,7 +58,7 @@ bexe init
 
 Pass `--local` to write `./bexe.toml`, `--basalt-root <path>` to configure non-interactively, or `--force` to overwrite an existing file (or copy [bexe.example.toml](bexe.example.toml) manually).
 
-Before launching, put your API key on the first line of `.api-key` in the Basalt root. Keep the file private (`chmod 600 .api-key` on Unix) and outside version control.
+API keys are optional. To authenticate, put your API key on the first line of `.api-key` in the Basalt root and keep the file private (`chmod 600 .api-key` on Unix) and outside version control. When the file is missing or its first line is empty, Bexe starts Basalt without authentication (Basalt warns if the listener is reachable from other devices).
 
 Run `bexe list` to check discovery (by default Bexe looks for `basalt_config*.json` in the Basalt root), then launch the picker:
 
@@ -156,7 +156,7 @@ The request body is `{"model": "MODEL_ID"}`. Sleep and Unload are disabled
 while the selected model has running or queued requests. Loading, initialization
 and pending commands block other model commands, as in Basalt's web console.
 `parked_mib` identifies models parked in RAM. Commands run in the background
-with authentication from `api_key_file`; loading has a separate 30-minute
+with the same authentication as the server; loading has a separate 30-minute
 timeout, while telemetry retains its 750 ms timeout. Outcomes are confirmed by
 subsequent Basalt status responses, not by changing the configuration or
 assuming a local allocation decision.
@@ -184,11 +184,13 @@ Relative `basalt_root` paths start at the TOML file's directory (default
 | `default_config` | Accepted but currently has no effect on selection or launch |
 | `config_dir` | Directory scanned for Basalt configuration files |
 | `config_pattern` | Glob pattern for configuration discovery (`totals` files are excluded) |
-| `api_key_file` | Path passed to `--api-key-file` and read for authenticated telemetry and model-control requests |
+| `api_key_file` | Path passed to `--api-key-file` and read for authenticated telemetry and model-control requests only when it holds a key; omitted when missing or empty, so Basalt runs without authentication |
 | `python` | Optional override passed as `--python` to Basalt |
 | `rex` | Rex status reporting mode: `auto` (default), `always`, or `never` |
 
 Bexe discovers JSON files matching `config_pattern` (default `basalt_config*.json`) and excludes `totals` files in any naming position. Its reader accepts UTF-8 BOMs and `//` line comments outside strings, and flags invalid configurations without stopping discovery. Full engine validation is left to Basalt.
+
+Forwarded `--api-key-file` or `--api-key` overrides the configured key for both Basalt and the dashboard. Relative key file paths resolve from the Basalt root. Without a key, Bexe omits the HTTP `Authorization` header.
 
 **Security:** keep API keys in `api_key_file`. Do not put API keys in Basalt JSON configurations or command-line arguments. Bexe forwards extra arguments and displays server output. Review logs before sharing them.
 

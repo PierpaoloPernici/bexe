@@ -3,6 +3,7 @@ use bexe::config::{
 };
 use bexe::integration::rex::{RexEnv, RexReporter};
 use bexe::launcher;
+use bexe::models::api_key_configured;
 use bexe::platform;
 use bexe::tui;
 use clap::{Parser, Subcommand};
@@ -302,23 +303,30 @@ fn write_preflight_summary(
             writeln!(output, "  configs: warning - failed to discover ({error})")?;
         }
     }
-    if config.api_key_file.is_file() {
-        writeln!(
-            output,
-            "  api_key_file: ok ({})",
-            config.api_key_file.display()
-        )?;
-    } else {
+    // A key is optional: without one Basalt runs without authentication.
+    if !config.api_key_file.is_file() {
         #[cfg(unix)]
         writeln!(
             output,
-            "  api_key_file: note - missing at {}; put your API key on the first line (chmod 600)",
+            "  api_key_file: no key file at {}; server will run without authentication (optional: put a key on the first line, chmod 600)",
             config.api_key_file.display()
         )?;
         #[cfg(not(unix))]
         writeln!(
             output,
-            "  api_key_file: note - missing at {}; put your API key on the first line",
+            "  api_key_file: no key file at {}; server will run without authentication (optional: put a key on the first line)",
+            config.api_key_file.display()
+        )?;
+    } else if !api_key_configured(&config.api_key_file) {
+        writeln!(
+            output,
+            "  api_key_file: empty at {}; server will run without authentication",
+            config.api_key_file.display()
+        )?;
+    } else {
+        writeln!(
+            output,
+            "  api_key_file: ok ({})",
             config.api_key_file.display()
         )?;
     }
@@ -669,7 +677,25 @@ mod tests {
         let summary = String::from_utf8(out).unwrap();
         assert!(summary.contains("basalt_exe: warning"));
         assert!(summary.contains("configs: warning"));
-        assert!(summary.contains("api_key_file: note"));
+        assert!(summary.contains("api_key_file: no key file"));
+
+        // An existing but empty key file is also no key, not a warning.
+        let empty_key_root = temp.path().join("empty_key_basalt");
+        fs::create_dir_all(&empty_key_root).unwrap();
+        write_file(&empty_key_root.join(".api-key"), "  \n");
+        let mut out = Vec::new();
+        init_config_at(
+            &cwd,
+            &user_target,
+            Some(empty_key_root),
+            true,
+            false,
+            &mut empty_in,
+            &mut out,
+        )
+        .unwrap();
+        let summary = String::from_utf8(out).unwrap();
+        assert!(summary.contains("api_key_file: empty"));
     }
 
     #[test]

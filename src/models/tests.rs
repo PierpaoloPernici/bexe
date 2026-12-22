@@ -343,7 +343,7 @@ fn controller_serializes_requests_and_does_not_wait_on_drop() {
     let mut controller = Controller::start_with_timeouts(
         Some("127.0.0.1"),
         port,
-        key.path().to_path_buf(),
+        read_api_key(key.path()),
         Duration::from_secs(1),
         Duration::from_secs(1),
     );
@@ -370,16 +370,39 @@ fn controller_serializes_requests_and_does_not_wait_on_drop() {
     let mut controller = Controller::start_with_timeouts(
         Some("127.0.0.1"),
         port,
-        key.path().to_path_buf(),
+        String::new(),
         Duration::from_secs(1),
         Duration::from_secs(1),
     );
     controller.request("a", Action::Load).unwrap();
-    let _ = request.recv().unwrap();
+    assert!(
+        !request
+            .recv()
+            .unwrap()
+            .to_ascii_lowercase()
+            .contains("authorization:")
+    );
     let started = Instant::now();
     drop(controller);
     assert!(started.elapsed() < Duration::from_millis(100));
     handle.join().unwrap();
+}
+
+#[test]
+fn api_key_configured_distinguishes_missing_empty_and_present() {
+    let temp = tempfile::tempdir().unwrap();
+    assert!(!api_key_configured(&temp.path().join("missing")));
+
+    let key = temp.path().join("key");
+    std::fs::write(&key, "").unwrap();
+    assert!(!api_key_configured(&key));
+    std::fs::write(&key, "  \nsecond line").unwrap();
+    assert!(!api_key_configured(&key));
+    std::fs::write(&key, "\u{feff}  ").unwrap();
+    assert!(!api_key_configured(&key));
+    std::fs::write(&key, "  secret  \nignored").unwrap();
+    assert!(api_key_configured(&key));
+    assert_eq!(read_api_key(&key), "secret");
 }
 
 #[test]

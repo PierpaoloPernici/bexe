@@ -106,11 +106,9 @@ pub(super) fn run(
     };
     let start = Instant::now();
     let mut monitor = None;
-    let mut model_control = model_api::Controller::start(
-        effective_host.as_deref(),
-        effective_port,
-        config.api_key_file.clone(),
-    );
+    let key = launcher::effective_api_key(config, forwarded);
+    let mut model_control =
+        model_api::Controller::start(effective_host.as_deref(), effective_port, key.clone());
 
     loop {
         if let Some(process) = server.as_mut() {
@@ -145,7 +143,7 @@ pub(super) fn run(
                 monitor = Some(Monitor::start(
                     effective_host.as_deref(),
                     effective_port,
-                    config.api_key_file.clone(),
+                    key.clone(),
                 ));
             }
             log.ready

@@ -2,6 +2,7 @@
 
 use crate::config::{BexeConfig, ConfigPreview};
 use crate::integration::rex::RexReporter;
+use crate::models::{api_key_configured, read_api_key};
 use crate::{
     logs::{self, Logs},
     platform,
@@ -64,8 +65,13 @@ pub fn effective_endpoint(
     (host, port)
 }
 
-/// Builds the Basalt command without reading the API key file. Forwarded
-/// arguments are appended unchanged.
+/// Builds the Basalt command. Forwarded arguments are appended unchanged.
+///
+/// Authentication is optional: `--api-key-file` is passed only when the
+/// configured key file holds a key (see `api_key_configured`), and never
+/// when forwarded arguments supply `--api-key` or `--api-key-file`
+/// themselves, so a no-key setup starts Basalt without authentication
+/// instead of failing on a missing file.
 pub fn command(config: &BexeConfig, preview: &ConfigPreview, forwarded: &[OsString]) -> Command {
     let mut command = Command::new(&config.basalt_exe);
     command.current_dir(&config.basalt_root);
@@ -73,13 +79,54 @@ pub fn command(config: &BexeConfig, preview: &ConfigPreview, forwarded: &[OsStri
     if let Some(python) = &config.python {
         command.arg("--python").arg(python);
     }
+    if forwarded_auth(forwarded).is_none() && api_key_configured(&config.api_key_file) {
+        command.arg("--api-key-file").arg(&config.api_key_file);
+    }
+    command.arg("--config").arg(&preview.path).args(forwarded);
     command
-        .arg("--api-key-file")
-        .arg(&config.api_key_file)
-        .arg("--config")
-        .arg(&preview.path)
-        .args(forwarded);
-    command
+}
+
+enum Auth<'a> {
+    Key(&'a str),
+    File(&'a std::ffi::OsStr),
+}
+
+fn forwarded_auth(args: &[OsString]) -> Option<Auth<'_>> {
+    let mut auth = None;
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        match arg.to_str() {
+            Some("--") => break,
+            Some("--api-key") => {
+                auth = Some(Auth::Key(
+                    args.next().and_then(|v| v.to_str()).unwrap_or_default(),
+                ))
+            }
+            Some("--api-key-file") => {
+                auth = Some(Auth::File(
+                    args.next().map(|v| v.as_os_str()).unwrap_or_default(),
+                ))
+            }
+            Some(value) => {
+                if let Some(key) = value.strip_prefix("--api-key=") {
+                    auth = Some(Auth::Key(key));
+                } else if let Some(file) = value.strip_prefix("--api-key-file=") {
+                    auth = Some(Auth::File(file.as_ref()));
+                }
+            }
+            None => (),
+        }
+    }
+    auth
+}
+
+/// Resolve relative CLI paths in the server's working directory.
+pub fn effective_api_key(config: &BexeConfig, forwarded: &[OsString]) -> String {
+    match forwarded_auth(forwarded) {
+        Some(Auth::Key(key)) => key.trim().to_owned(),
+        Some(Auth::File(file)) => read_api_key(&config.basalt_root.join(file)),
+        None => read_api_key(&config.api_key_file),
+    }
 }
 
 /// Runs Basalt directly without the TUI, forwarding both output streams and
@@ -316,15 +363,24 @@ mod tests {
         );
     }
 
+    fn arguments(command: &Command) -> Vec<OsString> {
+        command.get_args().map(OsString::from).collect()
+    }
+
     #[test]
     fn command_preserves_paths_and_forwarded_arguments() {
+        let temp = tempfile::tempdir().unwrap();
+        let key_file = temp.path().join(".api-key");
+        std::fs::write(&key_file, "secret\n").unwrap();
+        let mut config = config();
+        config.api_key_file = key_file.clone();
         let forwarded = vec![
             OsString::from("--port"),
             OsString::from("9000"),
             OsString::from("--"),
             OsString::from("literal value"),
         ];
-        let command = command(&config(), &preview(), &forwarded);
+        let command = command(&config, &preview(), &forwarded);
         assert_eq!(
             command.get_program(),
             Path::new("/tmp/basalt root/bin/basalt")
@@ -333,15 +389,14 @@ mod tests {
             command.get_current_dir(),
             Some(Path::new("/tmp/basalt root"))
         );
-        let arguments: Vec<OsString> = command.get_args().map(OsString::from).collect();
         assert_eq!(
-            arguments,
+            arguments(&command),
             vec![
                 OsString::from("serve"),
                 OsString::from("--python"),
                 OsString::from("python3"),
                 OsString::from("--api-key-file"),
-                OsString::from("/tmp/basalt root/.api-key"),
+                OsString::from(key_file),
                 OsString::from("--config"),
                 OsString::from("/tmp/basalt root/config with spaces.json"),
                 OsString::from("--port"),
@@ -350,6 +405,71 @@ mod tests {
                 OsString::from("literal value"),
             ]
         );
+    }
+
+    #[test]
+    fn command_omits_api_key_file_without_a_configured_key() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut config = config();
+        config.api_key_file = temp.path().join(".api-key");
+        let args = arguments(&command(&config, &preview(), &[]));
+        assert!(!args.iter().any(|arg| arg.as_os_str() == "--api-key-file"));
+        assert!(args.iter().any(|arg| arg.as_os_str() == "--config"));
+
+        std::fs::write(&config.api_key_file, "  \n").unwrap();
+        let args = arguments(&command(&config, &preview(), &[]));
+        assert!(!args.iter().any(|arg| arg.as_os_str() == "--api-key-file"));
+    }
+
+    #[test]
+    fn dashboard_uses_server_credentials() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut config = config();
+        config.basalt_root = temp.path().to_owned();
+        config.api_key_file = temp.path().join(".api-key");
+        assert!(effective_api_key(&config, &[]).is_empty());
+        std::fs::write(&config.api_key_file, "default").unwrap();
+        std::fs::write(temp.path().join("other key"), "override\nignored").unwrap();
+        assert_eq!(effective_api_key(&config, &[]), "default");
+        for args in [
+            vec!["--api-key", " override "],
+            vec!["--api-key=override"],
+            vec!["--api-key-file", "other key"],
+            vec!["--api-key-file=other key"],
+        ] {
+            let args: Vec<_> = args.into_iter().map(OsString::from).collect();
+            assert_eq!(effective_api_key(&config, &args), "override");
+        }
+    }
+
+    #[test]
+    fn command_omits_api_key_file_when_forwarded_supplies_auth() {
+        let temp = tempfile::tempdir().unwrap();
+        let key_file = temp.path().join(".api-key");
+        std::fs::write(&key_file, "secret\n").unwrap();
+        let mut config = config();
+        config.api_key_file = key_file;
+        for forwarded in [
+            vec![OsString::from("--api-key"), OsString::from("override")],
+            vec![OsString::from("--api-key=override")],
+            vec![
+                OsString::from("--api-key-file"),
+                OsString::from("other.key"),
+            ],
+            vec![OsString::from("--api-key-file=other.key")],
+        ] {
+            let args = arguments(&command(&config, &preview(), &forwarded));
+            assert_eq!(
+                args.iter()
+                    .filter(|arg| arg.as_os_str() == "--api-key-file")
+                    .count(),
+                forwarded
+                    .iter()
+                    .filter(|arg| arg.as_os_str() == "--api-key-file")
+                    .count(),
+                "bexe must not add its own key file: {forwarded:?}"
+            );
+        }
     }
 
     #[cfg(unix)]

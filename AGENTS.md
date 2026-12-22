@@ -116,10 +116,16 @@ character while searching. Respect `NO_COLOR` for verdict colors.
 
 - Run the platform's Basalt executable from the Basalt root with arguments
   equivalent to `bin/basalt serve --api-key-file .api-key --config <config>`.
-  Append forwarded arguments unchanged. Resolve the effective host and port
-  using Basalt's CLI, configuration and default precedence.
+  Authentication is optional: omit `--api-key-file` when the key file is
+  missing or its first line is empty (Basalt then runs without
+  authentication), and never add it when forwarded arguments supply
+  `--api-key` or `--api-key-file`. Append forwarded arguments unchanged.
+  Resolve the effective host and port using Basalt's CLI, configuration
+  and default precedence.
 - Keep secrets out of arguments, Rex environment records, logs and diagnostics.
-  Use the key file for authenticated requests. Never commit credentials.
+  Use the key file for authenticated requests when a key is configured;
+  without one, telemetry and model controls run unauthenticated. Never
+  commit credentials.
 - Inside Rex, run in the current terminal without opening, closing or moving
   tabs or windows. Emit Rex control sequences only inside Rex.
 - Preserve OSC 2 titles and OSC 7501 reports with app ID `log` and Base64

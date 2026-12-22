@@ -1,7 +1,7 @@
-use crate::models::{Model, ModelActivity, ModelRun, api_url, read_api_key};
+use crate::models::{Model, ModelActivity, ModelRun, api_url, authenticate};
 use reqwest::blocking::Client;
 use serde::Deserialize;
-use std::{path::PathBuf, sync::mpsc, thread, time::Duration};
+use std::{sync::mpsc, thread, time::Duration};
 
 #[derive(Default, Deserialize)]
 #[serde(default)]
@@ -284,17 +284,13 @@ fn sample(client: &Client, url: &str, key: &str) -> Snapshot {
     if snapshot.health.is_none() {
         return snapshot;
     }
-    if let Ok(response) = client.get(format!("{url}/metrics")).bearer_auth(key).send() {
+    if let Ok(response) = authenticate(client.get(format!("{url}/metrics")), key).send() {
         snapshot.unauthorized |= matches!(response.status().as_u16(), 401 | 403);
         if response.status().is_success() {
             snapshot.metrics = response.json().ok()
         }
     }
-    if let Ok(response) = client
-        .get(format!("{url}/v1/models"))
-        .bearer_auth(key)
-        .send()
-    {
+    if let Ok(response) = authenticate(client.get(format!("{url}/v1/models")), key).send() {
         snapshot.unauthorized |= matches!(response.status().as_u16(), 401 | 403);
         if response.status().is_success() {
             snapshot.models = response
@@ -313,9 +309,8 @@ pub struct Monitor {
 }
 
 impl Monitor {
-    pub fn start(host: Option<&str>, port: u16, key_file: PathBuf) -> Self {
+    pub fn start(host: Option<&str>, port: u16, key: String) -> Self {
         let url = api_url(host, port);
-        let key = read_api_key(&key_file);
         let (send, samples) = mpsc::sync_channel(1);
         let (stop, shutdown) = mpsc::channel();
         let worker = thread::spawn(move || {
@@ -459,6 +454,21 @@ mod tests {
             let _ = send.send(requests);
         });
         (url, receive, handle)
+    }
+
+    #[test]
+    fn sample_without_key_omits_authorization() {
+        let (url, requests, handle) = sequence(vec![
+            reply(200, r#"{"status":"ok","loaded":true}"#),
+            reply(200, "{}"),
+            reply(200, r#"{"data":[]}"#),
+        ]);
+        let client = Client::builder().no_proxy().build().unwrap();
+        assert!(sample(&client, &url, "").models.is_some());
+        for request in requests.recv().unwrap() {
+            assert!(!request.to_ascii_lowercase().contains("authorization:"));
+        }
+        handle.join().unwrap();
     }
 
     #[test]

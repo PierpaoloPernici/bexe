@@ -1,11 +1,6 @@
-use reqwest::blocking::Client;
+use reqwest::blocking::{Client, RequestBuilder};
 use serde::Deserialize;
-use std::{
-    path::{Path, PathBuf},
-    sync::mpsc,
-    thread,
-    time::Duration,
-};
+use std::{path::Path, sync::mpsc, thread, time::Duration};
 use thiserror::Error;
 
 pub const LOAD_TIMEOUT: Duration = Duration::from_secs(30 * 60);
@@ -317,6 +312,27 @@ pub fn read_api_key(path: &Path) -> String {
         .to_owned()
 }
 
+/// Whether `path` holds a usable API key: the file opens and its first line
+/// is non-empty after stripping a BOM and surrounding whitespace. A missing
+/// file or an empty first line means "no key configured": callers must not
+/// pass `--api-key-file`, which Basalt rejects in both cases. A file that
+/// exists but cannot be opened or read is reported as configured so Basalt
+/// fails fast with the real OS error instead of silently starting
+/// without authentication.
+pub fn api_key_configured(path: &Path) -> bool {
+    use std::io::{BufRead, BufReader, ErrorKind};
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == ErrorKind::NotFound => return false,
+        Err(_) => return true,
+    };
+    let mut first_line = String::new();
+    match BufReader::new(file).read_line(&mut first_line) {
+        Ok(_) => !first_line.trim_start_matches('\u{feff}').trim().is_empty(),
+        Err(_) => true,
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum ModelError {
     #[error("HTTP {status}: {message}")]
@@ -371,6 +387,14 @@ fn error_message(status: reqwest::StatusCode, body: &str) -> String {
         .unwrap_or_else(|| status.canonical_reason().unwrap_or("request failed").into())
 }
 
+pub(crate) fn authenticate(request: RequestBuilder, key: &str) -> RequestBuilder {
+    if key.is_empty() {
+        request
+    } else {
+        request.bearer_auth(key)
+    }
+}
+
 fn perform(
     client: &Client,
     url: &str,
@@ -378,9 +402,7 @@ fn perform(
     command: &Command,
     timeout: Duration,
 ) -> Result<(), ModelError> {
-    let response = client
-        .post(format!("{url}{}", command.action.path()))
-        .bearer_auth(key)
+    let response = authenticate(client.post(format!("{url}{}", command.action.path())), key)
         .json(&serde_json::json!({ "model": command.model_id }))
         .timeout(timeout)
         .send()
@@ -426,14 +448,14 @@ pub struct Controller {
 }
 
 impl Controller {
-    pub fn start(host: Option<&str>, port: u16, key_file: PathBuf) -> Self {
-        Self::start_with_timeouts(host, port, key_file, LOAD_TIMEOUT, COMMAND_TIMEOUT)
+    pub fn start(host: Option<&str>, port: u16, key: String) -> Self {
+        Self::start_with_timeouts(host, port, key, LOAD_TIMEOUT, COMMAND_TIMEOUT)
     }
 
     fn start_with_timeouts(
         host: Option<&str>,
         port: u16,
-        key_file: PathBuf,
+        key: String,
         load_timeout: Duration,
         command_timeout: Duration,
     ) -> Self {
@@ -446,7 +468,6 @@ impl Controller {
                 .map_err(|error| error.to_string())?;
             Ok((client, url))
         })();
-        let key = read_api_key(&key_file);
         let (commands, command_rx) = mpsc::sync_channel(1);
         let (result_tx, results) = mpsc::channel();
         let (stop, shutdown) = mpsc::channel();
