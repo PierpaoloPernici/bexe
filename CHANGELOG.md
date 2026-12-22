@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v0.1.1
+
 ### Changed
 
 - Bexe now starts Basalt without authentication when the API key file is missing or its first line is blank. Keep the listener on localhost if you run without a key.
