@@ -1,0 +1,18 @@
+# Changelog
+
+## Unreleased
+
+### Changed
+
+- Bexe now starts Basalt without authentication when the API key file is missing or its first line is blank. Keep the listener on localhost if you run without a key.
+- `bexe init` reports when the server will run without authentication.
+
+### Fixed
+
+- Telemetry and model controls now use the same credentials as Basalt when you forward `--api-key-file` or `--api-key`. Without a key, they omit the HTTP `Authorization` header.
+
+## v0.1.0
+
+- Browse, edit and validate Basalt configurations from the terminal, or launch a configuration directly with `bexe run`.
+- Monitor logs, request statistics and hardware metrics, and manage models from the dashboard.
+- Install Bexe on Linux, macOS or Windows and set up a local configuration with `bexe init`.

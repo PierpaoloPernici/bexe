@@ -219,7 +219,13 @@ cargo test
 
 **Coding agents:** read [AGENTS.md](AGENTS.md) before changing Bexe. It documents project boundaries, the hardware telemetry policy, architecture, and verification rules.
 
-### Release preview
+### Preparing a release
+
+Record user-visible changes under `## Unreleased` in [CHANGELOG.md](CHANGELOG.md).
+Before tagging, rename that heading to match the tag exactly (for example,
+`## v0.1.1`) and add a fresh `## Unreleased` above it. Commit the changelog
+before creating the tag. GitHub Releases uses that version's section followed
+by the automatically generated notes.
 
 Before tagging a release, run `python3 demo/record.py` on the inference machine
 to refresh [the README animation](assets/bexe-preview.gif) with live Qwen4 35B

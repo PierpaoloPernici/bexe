@@ -103,7 +103,18 @@ jobs:
         run: cd dist && sha256sum bexe-*.tar.gz bexe-*.zip > SHA256SUMS.txt
       - name: Verify release assets
         run: ls -la dist/
+      - name: Extract release notes from the changelog
+        run: |
+          awk -v heading="## $GITHUB_REF_NAME" '
+            /^## / { selected = ($0 == heading); next }
+            selected { print }
+          ' CHANGELOG.md > release-notes.md
+          if ! grep -q '[^[:space:]]' release-notes.md; then
+            echo "::error::Missing or empty CHANGELOG.md section for $GITHUB_REF_NAME"
+            exit 1
+          fi
       - uses: softprops/action-gh-release@v3
         with:
           files: dist/*
+          body_path: release-notes.md
           generate_release_notes: true
