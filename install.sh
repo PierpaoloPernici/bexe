@@ -24,9 +24,8 @@ ARCH=$(uname -m)
 
 case "$OS" in
   Linux) OS_PART="linux" ;;
-  Darwin) OS_PART="darwin" ;;
   *)
-    printf '%s\n' "Error: unsupported operating system '${OS}'. Supported: Linux, Darwin." >&2
+    printf '%s\n' "Error: unsupported operating system '${OS}'. Supported: Linux." >&2
     exit 1
     ;;
 esac
@@ -43,8 +42,6 @@ esac
 case "${OS_PART}-${ARCH_PART}" in
   linux-x86_64) TARGET="x86_64-unknown-linux-musl" ;;
   linux-aarch64) TARGET="aarch64-unknown-linux-musl" ;;
-  darwin-x86_64) TARGET="x86_64-apple-darwin" ;;
-  darwin-aarch64) TARGET="aarch64-apple-darwin" ;;
   *)
     printf '%s\n' "Error: unsupported platform '${OS_PART}-${ARCH_PART}'." >&2
     exit 1

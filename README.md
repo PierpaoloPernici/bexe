@@ -23,7 +23,7 @@ Browse configurations, preview model settings, launch inference servers and moni
 
 Install the latest prebuilt binary:
 
-**Linux / macOS**
+**Linux**
 
 ```sh
 curl -fsSL https://github.com/PierpaoloPernici/bexe/releases/latest/download/install.sh | sh
@@ -41,7 +41,7 @@ Pin a release with `BEXE_VERSION=v0.1.1` or set a custom destination with `BEXE_
 cargo install --locked --path .
 ```
 
-Bexe targets Linux, Windows and macOS. You can build, test and preview
+Bexe targets Linux and Windows. You can build, test and preview
 configurations without Basalt, Rex or a GPU. Serving requires a working local
 [Basalt installation](https://basaltllm.com) on supported hardware and an OS
 supported by Basalt (Linux or Windows).
@@ -111,7 +111,7 @@ Bexe reads hardware data only from Basalt. Missing readings stay unavailable.
 
 ### Editing and validation
 
-Pressing `e` suspends the picker and opens the selected configuration — valid or invalid — in the system editor, chosen from `VISUAL`, then `EDITOR`, then `nano` / `vim` / `vi` on Linux and macOS or Notepad on Windows. Editors with arguments (for example `EDITOR="code --wait"`) are supported, and paths with spaces are passed as a single argument. When the editor closes, even without saving, Bexe re-reads the configurations (keeping the selection and filter) and runs Basalt's own validator in the background:
+Pressing `e` suspends the picker and opens the selected configuration — valid or invalid — in the system editor, chosen from `VISUAL`, then `EDITOR`, then `nano` / `vim` / `vi` on Linux or Notepad on Windows. Editors with arguments (for example `EDITOR="code --wait"`) are supported, and paths with spaces are passed as a single argument. When the editor closes, even without saving, Bexe re-reads the configurations (keeping the selection and filter) and runs Basalt's own validator in the background:
 
 ```sh
 bin/basalt config check <config> --json
@@ -168,7 +168,7 @@ Bexe looks for configuration in the following order:
 1. `--config <path>`
 2. `./bexe.toml`
 3. `./bexe/bexe.toml`
-4. User config directory (`$XDG_CONFIG_HOME/bexe/bexe.toml`, defaulting to `~/.config/bexe/bexe.toml` on Linux/macOS, or `%APPDATA%\bexe\bexe.toml` on Windows)
+4. User config directory (`$XDG_CONFIG_HOME/bexe/bexe.toml`, defaulting to `~/.config/bexe/bexe.toml` on Linux, or `%APPDATA%\bexe\bexe.toml` on Windows)
 5. Zero-config fallback when `bin/basalt` (`bin/basalt.exe` on Windows) exists in the current directory
 
 Use `bexe --config /path/to/bexe.toml list` to select a file explicitly.

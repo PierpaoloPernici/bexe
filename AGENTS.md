@@ -14,7 +14,7 @@ describe planned behavior. Keep the roadmap current as features ship.
   When available, use `../run.sh` as the migration reference.
 - Keep Bexe independent. Do not modify Basalt, its configurations or the
   original launcher without explicit authorization. Invoke Basalt directly.
-- Target Linux, Windows and macOS for Bexe. Local inference requires a
+- Target Linux and Windows for Bexe. Local inference requires a
   compatible Basalt installation. Keep development and tests usable without
   Basalt, Rex or an NVIDIA GPU.
 - Prefer portable Rust libraries and path handling. Isolate OS-specific process

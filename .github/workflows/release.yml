@@ -43,16 +43,6 @@ jobs:
             archive: zip
             bin: bexe.exe
             musl: false
-          - target: aarch64-apple-darwin
-            os: macos-latest
-            archive: tar.gz
-            bin: bexe
-            musl: false
-          - target: x86_64-apple-darwin
-            os: macos-latest
-            archive: tar.gz
-            bin: bexe
-            musl: false
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7

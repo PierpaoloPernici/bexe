@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Removed
+
+- macOS build targets (`aarch64-apple-darwin`, `x86_64-apple-darwin`) and the Darwin branch of `install.sh`: Basalt does not run on macOS, so Bexe targets Linux and Windows only.
+
 ## v0.1.1
 
 ### Changed
