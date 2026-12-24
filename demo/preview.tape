@@ -6,28 +6,27 @@ Set Width 1720
 Set Height 1200
 Set Padding 8
 Set Framerate 10
-Set Theme { "background": "#080b0c", "foreground": "#f8f5ed", "cursor": "#080b0c" }
+Set Theme { "background": "#0e1114", "foreground": "#f8f5ed", "cursor": "#0e1114" }
 
 # Start off camera. Keep the shell, machine paths and server logs out of the GIF.
 Hide
 Type "bash launch.sh"
 Enter
 Wait+Screen@15s /DECODE/
-Tab
-Wait+Screen@180s /TOKENS PER REQUEST/
+Wait+Screen@180s /MODEL TOPOLOGY/
 Wait+Screen@120s /Total [4-9]/
 Wait+Screen@30s /Active [1-9]/
 Sleep 1s
 Show
-Sleep 5s
-Tab
-Sleep 5s
-Tab
+Sleep 6s
+Type "3"
+Sleep 4s
+Type "4"
+Sleep 4s
+Type "5"
 Sleep 3s
-Shift+Tab
-Sleep 2s
-Shift+Tab
-Sleep 3s
+Type "1"
+Sleep 4s
 Hide
 Ctrl+C
 Wait+Screen@30s /Exit/

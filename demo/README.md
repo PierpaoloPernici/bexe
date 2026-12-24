@@ -25,8 +25,7 @@ session. The displayed telemetry comes from live inference.
 
 Edit [preview.tape](preview.tape) to change the timing or terminal size.
 The tape hides startup, four warmup requests and shutdown.
-It visits Stats, Hardware and Models
-before returning to Stats. To check the tape without loading the model, run
+It visits Home (Crystallization), Stats, Hardware and Models before returning to Home. To check the tape without loading the model, run
 `vhs validate demo/preview.tape`.
 
 Review the generated [GIF](../assets/bexe-preview.gif) for readability and

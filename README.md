@@ -4,7 +4,7 @@
 
 <p align="center">Pick. Launch. Monitor.</p>
 
-<p align="center"><img src="assets/bexe-preview.gif" alt="Bexe monitoring live Qwen4 35B inference across Stats, Hardware and Models" width="100%"></p>
+<p align="center"><img src="assets/bexe-preview.gif" alt="Bexe monitoring live Qwen4 35B inference across Home Crystallization, Stats, Hardware and Models" width="100%"></p>
 
 Bexe is a lightweight terminal UI written in Rust for launching and monitoring [Basalt](https://github.com/jesdga95/basalt) inference servers.
 
@@ -36,7 +36,7 @@ curl -fsSL https://github.com/PierpaoloPernici/bexe/releases/latest/download/ins
 irm https://github.com/PierpaoloPernici/bexe/releases/latest/download/install.ps1 | iex
 ```
 
-Pin a release with `BEXE_VERSION=v0.1.1` or set a custom destination with `BEXE_INSTALL_DIR=...`. Alternatively, build from source from the repository root with Rust 1.88 or newer:
+Pin a release with `BEXE_VERSION=v0.2.0` or set a custom destination with `BEXE_INSTALL_DIR=...`. Alternatively, build from source from the repository root with Rust 1.88 or newer:
 
 ```sh
 cargo install --locked --path .
@@ -110,7 +110,7 @@ briefly flashes red. Neither effect indicates a measured time remaining.
 
 Read the two labels above the matrix independently.
 
-- **Placement live** uses the displayed model's `/metrics` map. Copper indicates
+- **Live weight placement** uses the displayed model's `/metrics` map. Copper indicates
   VRAM, blue-grey a peer GPU, charcoal RAM and yellow file storage. A sample can
   cover several layer-expert pairs or a range of weight bytes. Smaller windows
   group adjacent samples and show a tier only when it has a majority. Mixed,
@@ -130,12 +130,14 @@ other loaded models.
 
 ```sh
 bexe --no-animations
+bexe --crystal-mode compact
 bexe run basalt_config.json --ascii --no-animations -- --port 9000
 ```
 
+`--crystal-mode <auto|large|compact|glyph>` controls the crystal renderer (`auto` selects large 5×6 half-block crystals on spacious terminals, compact 3×4 on medium ones, and single-cell glyphs on narrow ones).
 `--no-animations` keeps measured updates and disables timed effects.
 `--ascii` replaces the Home matrix glyphs for fonts without hexagons.
-Both options belong before the forwarding separator. Bexe uses terminal color
+All three options belong before the forwarding separator. Bexe uses terminal color
 hints for RGB, indexed and basic palettes. Set `NO_COLOR=1` for monochrome.
 Animation frames run independently of HTTP polling and stop when Home is hidden.
 

@@ -92,6 +92,7 @@ def record(root, work):
     (work / "launch.sh").write_text('echo $$ > bexe.pid\nexec ' + shlex.join(command) + '\n')
     env = os.environ.copy()
     env.pop("NO_COLOR", None)
+    env["COLORTERM"] = "truecolor"
     with subprocess.Popen([VHS, str(TAPE)], cwd=work, env=env) as recorder:
         try:
             workload(f"http://127.0.0.1:{port}", key, recorder)

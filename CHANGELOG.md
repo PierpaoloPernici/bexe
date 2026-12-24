@@ -1,10 +1,13 @@
 # Changelog
 
-## Unreleased
+## v0.2.0
+
+See Basalt come alive.
+Introducing Crystallization.
 
 ### Added
 
-- The Home tab shows a persistent hexagonal matrix during model loading, inference and unload. Placement and aggregated MoE routing use Basalt telemetry. Illustrative waves are labeled separately.
+- Crystallization on the Home tab: a persistent hexagonal matrix showing adaptive half-block crystals (`--crystal-mode <auto|large|compact|glyph>`) during model loading, inference and unload, rendered with a basalt-mineral palette and molten-gold MoE routing contrast. Startup and loading progress ease smoothly at 20 FPS, while placement and aggregated MoE routing use Basalt telemetry and illustrative waves are labeled separately.
 - Use `--no-animations` to disable timed effects and `--ascii` for alternative matrix glyphs. Keys `1` through `5` select dashboard tabs directly.
 
 - Orca support in terminal integration: when Bexe runs inside Orca (`TERM_PROGRAM=Orca`), it emits the same OSC 2 titles and OSC 7501 status reports as inside Rex. Hosts are recognized case-insensitively.
