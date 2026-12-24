@@ -17,7 +17,7 @@ Browse configurations, preview model settings, launch inference servers and moni
 - Live model loading, sleep, wake and unload controls
 - Graceful server shutdown
 - Script-friendly CLI
-- Optional Rex integration
+- Optional terminal integration with Rex and Orca
 
 ## Quick start
 
@@ -42,7 +42,7 @@ cargo install --locked --path .
 ```
 
 Bexe targets Linux and Windows. You can build, test and preview
-configurations without Basalt, Rex or a GPU. Serving requires a working local
+configurations without Basalt, Rex, Orca or a GPU. Serving requires a working local
 [Basalt installation](https://basaltllm.com) on supported hardware and an OS
 supported by Basalt (Linux or Windows).
 
@@ -186,7 +186,7 @@ Relative `basalt_root` paths start at the TOML file's directory (default
 | `config_pattern` | Glob pattern for configuration discovery (`totals` files are excluded) |
 | `api_key_file` | Path passed to `--api-key-file` and read for authenticated telemetry and model-control requests only when it holds a key; omitted when missing or empty, so Basalt runs without authentication |
 | `python` | Optional override passed as `--python` to Basalt |
-| `rex` | Rex status reporting mode: `auto` (default), `always`, or `never` |
+| `terminal` | Terminal status reporting mode: `auto` (default), `always`, or `never`. The legacy key `rex` is still accepted |
 
 Bexe discovers JSON files matching `config_pattern` (default `basalt_config*.json`) and excludes `totals` files in any naming position. Its reader accepts UTF-8 BOMs and `//` line comments outside strings, and flags invalid configurations without stopping discovery. Full engine validation is left to Basalt.
 
@@ -194,11 +194,11 @@ Forwarded `--api-key-file` or `--api-key` overrides the configured key for both 
 
 **Security:** keep API keys in `api_key_file`. Do not put API keys in Basalt JSON configurations or command-line arguments. Bexe forwards extra arguments and displays server output. Review logs before sharing them.
 
-## Rex integration
+## Terminal integration
 
-Rex integration is optional and runs strictly inside the current terminal. Bexe never opens, closes, or moves Rex tabs or windows.
+Terminal integration is optional and runs strictly inside the current terminal. Bexe never opens, closes, or moves terminal tabs or windows.
 
-Control sequences are written only when `TERM_PROGRAM=rex` and `rex` is not `"never"`:
+Supported hosts are detected from `TERM_PROGRAM`: `rex` and `Orca` (case-insensitive). Both parse the same OSC Program Status Protocol, so Bexe emits identical sequences in both. Control sequences are written only inside a recognized host and only when `terminal` is not `"never"`:
 
 - **OSC 2 titles:** `basalt · starting`, `basalt · ready`, `basalt · stopped`, or `basalt · failed (<code>)`.
 - **OSC 7501 Program Status Protocol** (`app=log`, Base64 UTF-8 messages):
@@ -207,7 +207,7 @@ Control sequences are written only when `TERM_PROGRAM=rex` and `rex` is not `"ne
   - `idle` on intentional interruption (exit codes `130` or `143`).
   - `error` on start failures or other non-zero exit codes.
 
-Set `rex = "never"` in `bexe.toml` to disable all Rex escape sequences.
+Set `terminal = "never"` in `bexe.toml` to disable all terminal escape sequences.
 
 ## Development
 

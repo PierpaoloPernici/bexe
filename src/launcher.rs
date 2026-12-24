@@ -1,7 +1,7 @@
 //! Basalt process construction and direct local launches.
 
 use crate::config::{BexeConfig, ConfigPreview};
-use crate::integration::rex::RexReporter;
+use crate::integration::terminal::TerminalReporter;
 use crate::models::{api_key_configured, read_api_key};
 use crate::{
     logs::{self, Logs},
@@ -130,13 +130,13 @@ pub fn effective_api_key(config: &BexeConfig, forwarded: &[OsString]) -> String 
 }
 
 /// Runs Basalt directly without the TUI, forwarding both output streams and
-/// reporting Rex lifecycle updates when enabled.
+/// reporting terminal lifecycle updates when enabled.
 pub fn run_plain(
     config: &BexeConfig,
     preview: &ConfigPreview,
     forwarded: &[OsString],
     shutdown: &platform::Shutdown,
-    rex: &mut RexReporter,
+    reports: &mut TerminalReporter,
 ) -> io::Result<i32> {
     let (host, port) = effective_endpoint(preview, forwarded);
     let mut cmd = command(config, preview, forwarded);
@@ -148,7 +148,7 @@ pub fn run_plain(
         host.as_deref(),
         port,
         shutdown,
-        rex,
+        reports,
         stdout,
         stderr,
         &mut osc,
@@ -161,7 +161,7 @@ fn run_plain_command<O, E, R>(
     host: Option<&str>,
     port: u16,
     shutdown: &platform::Shutdown,
-    rex: &mut RexReporter,
+    reports: &mut TerminalReporter,
     stdout_out: Arc<Mutex<O>>,
     stderr_out: Arc<Mutex<E>>,
     osc_out: &mut R,
@@ -171,7 +171,7 @@ where
     E: Write + Send + 'static,
     R: Write,
 {
-    rex.write_start_serving(osc_out, host, port);
+    reports.write_start_serving(osc_out, host, port);
     platform::isolate(cmd);
     let mut child = match cmd
         .env("PYTHONUNBUFFERED", "1")
@@ -182,7 +182,7 @@ where
     {
         Ok(child) => child,
         Err(error) => {
-            rex.write_start_failure(osc_out, &error);
+            reports.write_start_failure(osc_out, &error);
             return Err(error);
         }
     };
@@ -195,7 +195,7 @@ where
     let mut stopping: Option<Instant> = None;
     let status = loop {
         if ready.load(Ordering::Relaxed) {
-            rex.write_mark_ready(osc_out);
+            reports.write_mark_ready(osc_out);
         }
         if let Some(status) = child.try_wait()? {
             break status;
@@ -215,11 +215,11 @@ where
     let _ = out_reader.join();
     let _ = err_reader.join();
     if ready.load(Ordering::Relaxed) {
-        rex.write_mark_ready(osc_out);
+        reports.write_mark_ready(osc_out);
     }
 
     let code = platform::exit_code(status);
-    rex.write_exit(osc_out, code);
+    reports.write_exit(osc_out, code);
     Ok(code)
 }
 
@@ -328,7 +328,7 @@ impl Drop for Server {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::RexMode;
+    use crate::config::TerminalMode;
     use std::path::{Path, PathBuf};
 
     fn config() -> BexeConfig {
@@ -340,7 +340,7 @@ mod tests {
             config_pattern: String::from("basalt_config*.json"),
             api_key_file: PathBuf::from("/tmp/basalt root/.api-key"),
             python: Some("python3".to_owned()),
-            rex: RexMode::Auto,
+            terminal: TerminalMode::Auto,
         }
     }
 
@@ -526,15 +526,15 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn run_plain_drains_streams_propagates_codes_and_emits_osc_only_in_rex() {
-        use crate::integration::rex::RexEnv;
+    fn run_plain_drains_streams_propagates_codes_and_emits_osc_only_in_supported_terminals() {
+        use crate::integration::terminal::TerminalEnv;
 
         let shutdown = platform::Shutdown::new().unwrap();
-        let make_env = |term: Option<&str>| RexEnv {
+        let make_env = |term: Option<&str>| TerminalEnv {
             term_program: term.map(str::to_owned),
         };
 
-        // Inside Rex: emits starting, working, ready, stopped/done on exit 0.
+        // Inside a supported terminal: emits starting, working, ready, stopped/done on exit 0.
         let mut cmd = Command::new("sh");
         cmd.args([
             "-c",
@@ -543,13 +543,13 @@ mod tests {
         let stdout = Arc::new(Mutex::new(Vec::<u8>::new()));
         let stderr = Arc::new(Mutex::new(Vec::<u8>::new()));
         let mut osc = Vec::new();
-        let mut rex = RexReporter::new(RexMode::Auto, make_env(Some("rex")));
+        let mut reports = TerminalReporter::new(TerminalMode::Auto, make_env(Some("rex")));
         let code = run_plain_command(
             &mut cmd,
             Some("0.0.0.0"),
             9000,
             &shutdown,
-            &mut rex,
+            &mut reports,
             stdout.clone(),
             stderr.clone(),
             &mut osc,
@@ -565,15 +565,22 @@ mod tests {
         assert!(osc_text.contains("\x1b]2;basalt \u{00b7} stopped\x07"));
         assert!(osc_text.contains("\x1b]7501;state=done:app=log:msg="));
 
-        // Outside Rex: no OSC sequences, exit code 7 propagated.
+        // Outside a supported terminal: no OSC sequences, exit code 7 propagated.
         let mut cmd = Command::new("sh");
         cmd.args(["-c", "echo out; exit 7"]);
         let stdout = Arc::new(Mutex::new(Vec::<u8>::new()));
         let stderr = Arc::new(Mutex::new(Vec::<u8>::new()));
         let mut osc = Vec::new();
-        let mut rex = RexReporter::new(RexMode::Auto, make_env(None));
+        let mut reports = TerminalReporter::new(TerminalMode::Auto, make_env(None));
         let code = run_plain_command(
-            &mut cmd, None, 8080, &shutdown, &mut rex, stdout, stderr, &mut osc,
+            &mut cmd,
+            None,
+            8080,
+            &shutdown,
+            &mut reports,
+            stdout,
+            stderr,
+            &mut osc,
         )
         .unwrap();
         assert_eq!(code, 7);
@@ -583,13 +590,13 @@ mod tests {
         let mut cmd = Command::new("sh");
         cmd.args(["-c", "exit 130"]);
         let mut osc = Vec::new();
-        let mut rex = RexReporter::new(RexMode::Auto, make_env(Some("rex")));
+        let mut reports = TerminalReporter::new(TerminalMode::Auto, make_env(Some("Orca")));
         let code = run_plain_command(
             &mut cmd,
             None,
             8080,
             &shutdown,
-            &mut rex,
+            &mut reports,
             Arc::new(Mutex::new(Vec::new())),
             Arc::new(Mutex::new(Vec::new())),
             &mut osc,
@@ -606,13 +613,13 @@ mod tests {
         let mut cmd = Command::new("sh");
         cmd.args(["-c", "kill -TERM $$"]);
         let mut osc = Vec::new();
-        let mut rex = RexReporter::new(RexMode::Auto, make_env(Some("rex")));
+        let mut reports = TerminalReporter::new(TerminalMode::Auto, make_env(Some("rex")));
         let code = run_plain_command(
             &mut cmd,
             None,
             8080,
             &shutdown,
-            &mut rex,
+            &mut reports,
             Arc::new(Mutex::new(Vec::new())),
             Arc::new(Mutex::new(Vec::new())),
             &mut osc,

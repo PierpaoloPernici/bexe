@@ -1,45 +1,72 @@
-//! Rex terminal integration: OSC 2 titles and OSC 7501 Program Status Protocol
+//! Terminal integration: OSC 2 titles and OSC 7501 Program Status Protocol
 //! reports in the current terminal.
+//!
+//! Supported hosts are detected from `TERM_PROGRAM`. Rex and Orca parse the
+//! same wire format, so one reporter serves both.
 
-use crate::config::RexMode;
+use crate::config::TerminalMode;
 use std::io::{self, Write};
 
 pub const NAME: &str = "basalt";
 pub const APP_ID: &str = "log";
 
-/// Captured Rex-related environment state. Passing this explicitly keeps
+/// Terminal hosts Bexe recognizes and reports into.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TerminalHost {
+    Rex,
+    Orca,
+}
+
+impl TerminalHost {
+    /// Recognizes hosts from `TERM_PROGRAM`, case-insensitively.
+    pub fn from_term_program(value: &str) -> Option<Self> {
+        if value.eq_ignore_ascii_case("rex") {
+            Some(Self::Rex)
+        } else if value.eq_ignore_ascii_case("orca") {
+            Some(Self::Orca)
+        } else {
+            None
+        }
+    }
+}
+
+/// Captured terminal-related environment state. Passing this explicitly keeps
 /// detection and tests free of process-wide environment mutations.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RexEnv {
+pub struct TerminalEnv {
     pub term_program: Option<String>,
 }
 
-impl RexEnv {
+impl TerminalEnv {
     pub fn from_process() -> Self {
         Self {
             term_program: std::env::var("TERM_PROGRAM").ok(),
         }
     }
 
-    pub fn in_rex(&self) -> bool {
-        self.term_program.as_deref() == Some("rex")
+    /// The recognized terminal host, when `TERM_PROGRAM` names one.
+    pub fn host(&self) -> Option<TerminalHost> {
+        self.term_program
+            .as_deref()
+            .and_then(TerminalHost::from_term_program)
     }
 
-    /// Never emit Rex control sequences outside Rex or when Rex is disabled.
-    pub fn emit_sequences(&self, mode: RexMode) -> bool {
-        mode != RexMode::Never && self.in_rex()
+    /// Never emit terminal control sequences outside a recognized host or when
+    /// the integration is disabled.
+    pub fn emit_sequences(&self, mode: TerminalMode) -> bool {
+        mode != TerminalMode::Never && self.host().is_some()
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RexStatus {
+pub enum ReportStatus {
     Working,
     Done,
     Idle,
     Error,
 }
 
-impl RexStatus {
+impl ReportStatus {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Working => "working",
@@ -78,7 +105,7 @@ pub fn format_title(state: &str) -> String {
     format!("\x1b]2;{NAME} \u{00b7} {state}\x07")
 }
 
-pub fn format_status(state: RexStatus, msg: &str) -> String {
+pub fn format_status(state: ReportStatus, msg: &str) -> String {
     format!(
         "\x1b]7501;state={}:app={APP_ID}:msg={}\x1b\\",
         state.as_str(),
@@ -86,26 +113,26 @@ pub fn format_status(state: RexStatus, msg: &str) -> String {
     )
 }
 
-pub fn exit_report(code: i32) -> (String, RexStatus, String) {
+pub fn exit_report(code: i32) -> (String, ReportStatus, String) {
     match code {
         0 => (
             "stopped".to_owned(),
-            RexStatus::Done,
+            ReportStatus::Done,
             "the server stopped".to_owned(),
         ),
         130 => (
             "stopped".to_owned(),
-            RexStatus::Idle,
+            ReportStatus::Idle,
             "stopped (Ctrl+C)".to_owned(),
         ),
         143 => (
             "stopped".to_owned(),
-            RexStatus::Idle,
+            ReportStatus::Idle,
             "stopped (SIGTERM)".to_owned(),
         ),
         other => (
             format!("failed ({other})"),
-            RexStatus::Error,
+            ReportStatus::Error,
             format!("the server exited with code {other}"),
         ),
     }
@@ -123,16 +150,17 @@ pub fn serving_message(host: Option<&str>, port: u16) -> String {
     }
 }
 
-/// Emits Rex OSC 2 titles and OSC 7501 status records when running inside Rex.
+/// Emits OSC 2 titles and OSC 7501 status records when running inside a
+/// recognized terminal host.
 #[derive(Debug)]
-pub struct RexReporter {
+pub struct TerminalReporter {
     enabled: bool,
     last_title: Option<String>,
     ready_reported: bool,
 }
 
-impl RexReporter {
-    pub fn new(mode: RexMode, env: RexEnv) -> Self {
+impl TerminalReporter {
+    pub fn new(mode: TerminalMode, env: TerminalEnv) -> Self {
         let enabled = env.emit_sequences(mode);
         Self {
             enabled,
@@ -165,7 +193,7 @@ impl RexReporter {
         let _ = writer.flush();
     }
 
-    pub fn write_status(&self, writer: &mut impl Write, state: RexStatus, msg: &str) {
+    pub fn write_status(&self, writer: &mut impl Write, state: ReportStatus, msg: &str) {
         if !self.enabled {
             return;
         }
@@ -178,7 +206,7 @@ impl RexReporter {
         self.last_title = None;
         self.write_title(writer, "starting");
         let msg = serving_message(host, port);
-        self.write_status(writer, RexStatus::Working, &msg);
+        self.write_status(writer, ReportStatus::Working, &msg);
     }
 
     pub fn write_mark_ready(&mut self, writer: &mut impl Write) {
@@ -198,7 +226,7 @@ impl RexReporter {
     pub fn write_start_failure(&mut self, writer: &mut impl Write, err: &io::Error) {
         self.write_title(writer, "failed");
         let msg = format!("failed to start server: {err}");
-        self.write_status(writer, RexStatus::Error, &msg);
+        self.write_status(writer, ReportStatus::Error, &msg);
     }
 
     pub fn start_serving(&mut self, host: Option<&str>, port: u16) {
@@ -226,10 +254,31 @@ impl RexReporter {
 mod tests {
     use super::*;
 
-    fn rex_env(term_program: Option<&str>) -> RexEnv {
-        RexEnv {
+    fn env(term_program: Option<&str>) -> TerminalEnv {
+        TerminalEnv {
             term_program: term_program.map(str::to_owned),
         }
+    }
+
+    #[test]
+    fn detects_supported_hosts_case_insensitively() {
+        assert_eq!(
+            TerminalHost::from_term_program("rex"),
+            Some(TerminalHost::Rex)
+        );
+        assert_eq!(
+            TerminalHost::from_term_program("Orca"),
+            Some(TerminalHost::Orca)
+        );
+        assert_eq!(
+            TerminalHost::from_term_program("ORCA"),
+            Some(TerminalHost::Orca)
+        );
+        assert_eq!(TerminalHost::from_term_program("xterm-256color"), None);
+        assert_eq!(TerminalHost::from_term_program(""), None);
+        assert_eq!(env(Some("rex")).host(), Some(TerminalHost::Rex));
+        assert_eq!(env(Some("Orca")).host(), Some(TerminalHost::Orca));
+        assert_eq!(env(None).host(), None);
     }
 
     #[test]
@@ -252,11 +301,11 @@ mod tests {
     fn osc_formatting_and_deduplication() {
         assert_eq!(format_title("ready"), "\x1b]2;basalt \u{00b7} ready\x07");
         assert_eq!(
-            format_status(RexStatus::Working, "serving on http://localhost:8080"),
+            format_status(ReportStatus::Working, "serving on http://localhost:8080"),
             "\x1b]7501;state=working:app=log:msg=c2VydmluZyBvbiBodHRwOi8vbG9jYWxob3N0OjgwODA=\x1b\\"
         );
 
-        let mut reporter = RexReporter::new(RexMode::Auto, rex_env(Some("rex")));
+        let mut reporter = TerminalReporter::new(TerminalMode::Auto, env(Some("rex")));
         let mut out = Vec::new();
         reporter.write_title(&mut out, "starting");
         reporter.write_title(&mut out, "starting");
@@ -271,12 +320,29 @@ mod tests {
     }
 
     #[test]
+    fn both_hosts_receive_identical_reports() {
+        let sequence_for = |term: &str| {
+            let mut reporter = TerminalReporter::new(TerminalMode::Auto, env(Some(term)));
+            let mut out = Vec::new();
+            reporter.write_start_serving(&mut out, None, 8080);
+            reporter.write_mark_ready(&mut out);
+            reporter.write_exit(&mut out, 0);
+            out
+        };
+        let rex = sequence_for("rex");
+        assert_eq!(rex, sequence_for("Orca"));
+        let text = String::from_utf8(rex).unwrap();
+        assert!(text.contains("\x1b]7501;state=working:app=log:msg="));
+        assert!(text.contains("\x1b]7501;state=done:app=log:msg="));
+    }
+
+    #[test]
     fn exit_report_maps_codes() {
         assert_eq!(
             exit_report(0),
             (
                 "stopped".to_owned(),
-                RexStatus::Done,
+                ReportStatus::Done,
                 "the server stopped".to_owned()
             )
         );
@@ -284,7 +350,7 @@ mod tests {
             exit_report(130),
             (
                 "stopped".to_owned(),
-                RexStatus::Idle,
+                ReportStatus::Idle,
                 "stopped (Ctrl+C)".to_owned()
             )
         );
@@ -292,7 +358,7 @@ mod tests {
             exit_report(143),
             (
                 "stopped".to_owned(),
-                RexStatus::Idle,
+                ReportStatus::Idle,
                 "stopped (SIGTERM)".to_owned()
             )
         );
@@ -300,7 +366,7 @@ mod tests {
             exit_report(7),
             (
                 "failed (7)".to_owned(),
-                RexStatus::Error,
+                ReportStatus::Error,
                 "the server exited with code 7".to_owned()
             )
         );
@@ -339,14 +405,15 @@ mod tests {
     }
 
     #[test]
-    fn gating_never_emits_outside_rex_or_when_disabled() {
+    fn gating_never_emits_outside_supported_hosts_or_when_disabled() {
         for (mode, env) in [
-            (RexMode::Auto, rex_env(None)),
-            (RexMode::Auto, rex_env(Some("xterm-256color"))),
-            (RexMode::Always, rex_env(None)),
-            (RexMode::Never, rex_env(Some("rex"))),
+            (TerminalMode::Auto, env(None)),
+            (TerminalMode::Auto, env(Some("xterm-256color"))),
+            (TerminalMode::Always, env(None)),
+            (TerminalMode::Never, env(Some("rex"))),
+            (TerminalMode::Never, env(Some("Orca"))),
         ] {
-            let mut reporter = RexReporter::new(mode, env);
+            let mut reporter = TerminalReporter::new(mode, env);
             assert!(!reporter.is_enabled());
             let mut out = Vec::new();
             reporter.write_start_serving(&mut out, None, 8080);
@@ -355,6 +422,7 @@ mod tests {
             reporter.write_start_failure(&mut out, &io::Error::other("boom"));
             assert!(out.is_empty());
         }
-        assert!(RexReporter::new(RexMode::Always, rex_env(Some("rex"))).is_enabled());
+        assert!(TerminalReporter::new(TerminalMode::Auto, env(Some("rex"))).is_enabled());
+        assert!(TerminalReporter::new(TerminalMode::Auto, env(Some("Orca"))).is_enabled());
     }
 }

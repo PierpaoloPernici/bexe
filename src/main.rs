@@ -1,7 +1,7 @@
 use bexe::config::{
     BexeConfig, ConfigError, DiscoveredConfig, discover, has_basalt_executable, read_basalt_config,
 };
-use bexe::integration::rex::{RexEnv, RexReporter};
+use bexe::integration::terminal::{TerminalEnv, TerminalReporter};
 use bexe::launcher;
 use bexe::models::api_key_configured;
 use bexe::platform;
@@ -95,8 +95,8 @@ fn interactive(config_path: Option<PathBuf>) -> Result<ExitCode, Box<dyn Error>>
         print_entries(&entries);
         return Ok(ExitCode::SUCCESS);
     }
-    let mut rex = RexReporter::new(config.rex, RexEnv::from_process());
-    tui::run(&config, entries, &mut rex)?;
+    let mut reports = TerminalReporter::new(config.terminal, TerminalEnv::from_process());
+    tui::run(&config, entries, &mut reports)?;
     Ok(ExitCode::SUCCESS)
 }
 
@@ -108,12 +108,12 @@ fn run_direct(
     let config = load_config(bexe_config_path)?;
     let resolved = resolve_basalt_config(&config, &basalt_config);
     let preview = read_basalt_config(&resolved)?;
-    let mut rex = RexReporter::new(config.rex, RexEnv::from_process());
+    let mut reports = TerminalReporter::new(config.terminal, TerminalEnv::from_process());
     let code = if io::stdin().is_terminal() && io::stdout().is_terminal() {
-        tui::run_session(&config, &preview, &forwarded, &mut rex)?
+        tui::run_session(&config, &preview, &forwarded, &mut reports)?
     } else {
         let shutdown = platform::Shutdown::new()?;
-        launcher::run_plain(&config, &preview, &forwarded, &shutdown, &mut rex)?
+        launcher::run_plain(&config, &preview, &forwarded, &shutdown, &mut reports)?
     };
     Ok(platform::to_process_exit_code(code))
 }
@@ -246,7 +246,8 @@ api_key_file = \".api-key\"\n\
 \n\
 # Basalt selects its own Python environment unless overridden.\n\
 # python = \"python3\"\n\
-rex = \"auto\"\n"
+# Terminal status reporting (Rex and Orca): auto, always or never.\n\
+terminal = \"auto\"\n"
     );
 
     if let Some(parent) = target.parent()

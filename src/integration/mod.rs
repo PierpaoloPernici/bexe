@@ -1,1 +1,1 @@
-pub mod rex;
+pub mod terminal;

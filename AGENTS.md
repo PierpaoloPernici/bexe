@@ -2,7 +2,7 @@
 
 Bexe is a cross-platform Rust terminal application for organizing, launching
 and monitoring Basalt configurations. Its first milestone replaces the local
-`../run.sh` workflow while preserving Rex integration.
+`../run.sh` workflow while preserving terminal integration.
 
 This document is the project plan and contributor guide. The milestones below
 describe planned behavior. Keep the roadmap current as features ship.
@@ -16,10 +16,10 @@ describe planned behavior. Keep the roadmap current as features ship.
   original launcher without explicit authorization. Invoke Basalt directly.
 - Target Linux and Windows for Bexe. Local inference requires a
   compatible Basalt installation. Keep development and tests usable without
-  Basalt, Rex or an NVIDIA GPU.
+  Basalt, Rex, Orca or an NVIDIA GPU.
 - Prefer portable Rust libraries and path handling. Isolate OS-specific process
   and terminal behavior. Avoid shell dependencies and hard-coded machine paths.
-  Rex is optional. Keep the telemetry client independent of local process
+  Terminal integration is optional. Keep the telemetry client independent of local process
   ownership so future remote monitoring is possible.
 
 ## Hardware data policy
@@ -52,7 +52,7 @@ dependencies. Introduce modules as their responsibilities become necessary.
 | `editor` | Resolve the system editor and open a configuration file |
 | `validate` | Run `basalt config check --json` and interpret its verdict |
 | `launcher` | Spawn, supervise, stop and reap the server |
-| `integration::rex` | Emit titles and status reports in the current terminal |
+| `integration::terminal` | Emit titles and status reports in the current terminal (Rex and Orca) |
 | `telemetry` | Read Basalt HTTP responses into typed snapshots |
 | `models` | Model state, authenticated control requests and background command serialization |
 | `logs` | Collect both output streams and classify log records |
@@ -75,8 +75,9 @@ and retains the Logs/Stats toggle elsewhere. Selection, scroll positions and
 log collection survive panel changes.
 Decode and prefill use the web console's live rates
 and label previous request values when idle. Direct CLI launches (`bexe run`),
-noninteractive plain output and status-only Rex integration (OSC 2 titles and
-OSC 7501 status reports in the current terminal) are implemented.
+noninteractive plain output and status-only terminal integration (Rex and
+Orca: OSC 2 titles and OSC 7501 status reports in the current terminal) are
+implemented.
 
 ### Commands and selection
 
@@ -112,7 +113,7 @@ results are discarded, and no configuration is validated on picker open.
 `PickerAction::Edit(PathBuf)` carries the edit request; `e` is a literal
 character while searching. Respect `NO_COLOR` for verdict colors.
 
-### Process and Rex
+### Process and terminal integration
 
 - Run the platform's Basalt executable from the Basalt root with arguments
   equivalent to `bin/basalt serve --api-key-file .api-key --config <config>`.
@@ -122,12 +123,13 @@ character while searching. Respect `NO_COLOR` for verdict colors.
   `--api-key` or `--api-key-file`. Append forwarded arguments unchanged.
   Resolve the effective host and port using Basalt's CLI, configuration
   and default precedence.
-- Keep secrets out of arguments, Rex environment records, logs and diagnostics.
+- Keep secrets out of arguments, terminal environment records, logs and diagnostics.
   Use the key file for authenticated requests when a key is configured;
   without one, telemetry and model controls run unauthenticated. Never
   commit credentials.
-- Inside Rex, run in the current terminal without opening, closing or moving
-  tabs or windows. Emit Rex control sequences only inside Rex.
+- Inside a supported terminal (Rex, Orca), run in the current terminal without
+  opening, closing or moving tabs or windows. Emit terminal control sequences
+  only inside a supported terminal, detected from `TERM_PROGRAM`.
 - Preserve OSC 2 titles and OSC 7501 reports with app ID `log` and Base64
   UTF-8 messages. Report working during serving, done on success, idle on
   intentional interruption (130 or 143), and error on other failures.
@@ -194,7 +196,7 @@ decisions itself.
 - Once the crate exists, run `cargo fmt --check`, `cargo clippy` and `cargo test`.
 - Test discovery with valid, commented, malformed and totals files. Cover
   selection, cancellation, argument boundaries, paths with spaces and overrides.
-- Use simulated children and Rex responses to test status reports, exit
+- Use simulated children and terminal host responses to test status reports, exit
   codes, interruption, stream draining and terminal restoration.
 - Use mock HTTP responses for startup, ready, idle, generation, missing fields,
   multiple GPUs, authorization errors and outages. Verify that absent metrics
@@ -204,5 +206,6 @@ decisions itself.
   discarding, launch blocking, and correction of an invalid configuration
   followed by launch. Verify against the real Basalt validator with
   temporary configurations, without modifying shipped configurations.
-- Verify the complete workflow with real Basalt and Rex where available.
-  Report which checks ran and distinguish simulated results from live checks.
+- Verify the complete workflow with real Basalt and supported terminals where
+  available. Report which checks ran and distinguish simulated results from
+  live checks.

@@ -253,7 +253,7 @@ pub fn interpret(code: Option<i32>, stdout: &[u8]) -> ValidationStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::RexMode;
+    use crate::config::TerminalMode;
     use std::ffi::OsString;
     use std::path::PathBuf;
 
@@ -266,7 +266,7 @@ mod tests {
             config_pattern: String::from("basalt_config*.json"),
             api_key_file: PathBuf::from("/tmp/basalt root/.api-key"),
             python: Some("python3".to_owned()),
-            rex: RexMode::Auto,
+            terminal: TerminalMode::Auto,
         }
     }
 

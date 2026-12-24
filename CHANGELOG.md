@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Added
+
+- Orca support in terminal integration: when Bexe runs inside Orca (`TERM_PROGRAM=Orca`), it emits the same OSC 2 titles and OSC 7501 status reports as inside Rex. Hosts are recognized case-insensitively.
+
+### Changed
+
+- Renamed the `rex` configuration key to `terminal` (module `integration::terminal`). Existing `bexe.toml` files using `rex` keep working.
+
 ### Removed
 
 - macOS build targets (`aarch64-apple-darwin`, `x86_64-apple-darwin`) and the Darwin branch of `install.sh`: Basalt does not run on macOS, so Bexe targets Linux and Windows only.

@@ -12,7 +12,7 @@ mod theme;
 
 use crate::app::{Picker, PickerAction};
 use crate::config::{BexeConfig, ConfigPreview, DiscoveredConfig};
-use crate::integration::rex::RexReporter;
+use crate::integration::terminal::TerminalReporter;
 use crate::validate::ValidationStatus;
 use crossterm::cursor::Show;
 use crossterm::event::{self, Event};
@@ -42,7 +42,7 @@ pub fn run_session(
     config: &BexeConfig,
     preview: &ConfigPreview,
     forwarded: &[OsString],
-    rex: &mut RexReporter,
+    reports: &mut TerminalReporter,
 ) -> io::Result<i32> {
     let shutdown = crate::platform::Shutdown::new()?;
     let _session = TerminalSession::new()?;
@@ -55,7 +55,7 @@ pub fn run_session(
         preview,
         forwarded,
         &shutdown,
-        rex,
+        reports,
         false,
     )
 }
@@ -65,7 +65,7 @@ pub fn run_session(
 pub fn run(
     config: &BexeConfig,
     entries: Vec<DiscoveredConfig>,
-    rex: &mut RexReporter,
+    reports: &mut TerminalReporter,
 ) -> io::Result<()> {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return Ok(());
@@ -98,7 +98,15 @@ pub fn run(
                     return Ok(());
                 }
                 PickerAction::Launch(preview) => {
-                    session::run(&mut terminal, config, &preview, &[], &shutdown, rex, true)?;
+                    session::run(
+                        &mut terminal,
+                        config,
+                        &preview,
+                        &[],
+                        &shutdown,
+                        reports,
+                        true,
+                    )?;
                     if shutdown.requested() {
                         return Ok(());
                     }

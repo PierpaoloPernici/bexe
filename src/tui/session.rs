@@ -2,7 +2,7 @@ use super::theme;
 use super::*;
 use crate::{
     config::BexeConfig,
-    integration::rex::RexReporter,
+    integration::terminal::TerminalReporter,
     launcher::{self, Server},
     logs::Logs,
     models as model_api, platform,
@@ -81,7 +81,7 @@ pub(super) fn run(
     preview: &ConfigPreview,
     forwarded: &[OsString],
     shutdown: &platform::Shutdown,
-    rex: &mut RexReporter,
+    reports: &mut TerminalReporter,
     return_to_picker: bool,
 ) -> io::Result<i32> {
     let logs = Arc::new(Mutex::new(Logs::default()));
@@ -91,7 +91,7 @@ pub(super) fn run(
         return_to_picker,
         ..Default::default()
     };
-    rex.start_serving(effective_host.as_deref(), effective_port);
+    reports.start_serving(effective_host.as_deref(), effective_port);
     let mut exit_code = 1;
     let mut server = match Server::start(config, preview, forwarded, &logs) {
         Ok(server) => Some(server),
@@ -100,7 +100,7 @@ pub(super) fn run(
                 .unwrap()
                 .push(format!("basalt launch: error: {e}"));
             view.status = Some("Failed to start".into());
-            rex.report_start_failure(&e);
+            reports.report_start_failure(&e);
             None
         }
     };
@@ -127,7 +127,7 @@ pub(super) fn run(
                 server = None;
                 monitor = None;
                 view.snapshot = Snapshot::default();
-                rex.report_exit(code);
+                reports.report_exit(code);
             } else if process.timed_out() || (shutdown.requested() && !view.stopping) {
                 process.stop()?;
                 view.stopping = true;
@@ -190,7 +190,7 @@ pub(super) fn run(
             }
         }
         if log_ready || view.snapshot.health.as_ref().is_some_and(|h| h.loaded) {
-            rex.mark_ready();
+            reports.mark_ready();
         }
         terminal.draw(|frame| draw(frame, preview, &mut view, &logs.lock().unwrap()))?;
         if !event::poll(Duration::from_millis(100))? {

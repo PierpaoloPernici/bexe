@@ -60,7 +60,7 @@ impl ConfigError {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
-pub enum RexMode {
+pub enum TerminalMode {
     #[default]
     Auto,
     Always,
@@ -78,7 +78,9 @@ pub struct BexeConfig {
     pub config_pattern: String,
     pub api_key_file: PathBuf,
     pub python: Option<String>,
-    pub rex: RexMode,
+    /// Terminal status reporting mode. Accepts the legacy `rex` key.
+    #[serde(alias = "rex")]
+    pub terminal: TerminalMode,
 }
 
 impl Default for BexeConfig {
@@ -95,7 +97,7 @@ impl Default for BexeConfig {
             config_pattern: String::from("basalt_config*.json"),
             api_key_file: PathBuf::from(".api-key"),
             python: None,
-            rex: RexMode::Auto,
+            terminal: TerminalMode::Auto,
         }
     }
 }
@@ -482,7 +484,7 @@ config_dir = "configs"
 config_pattern = "basalt_config*.json"
 api_key_file = "secrets/key.txt"
 python = "python3"
-rex = "never"
+terminal = "never"
 "#,
         );
 
@@ -493,7 +495,16 @@ rex = "never"
         assert_eq!(config.config_dir, root.join("configs"));
         assert_eq!(config.api_key_file, root.join("secrets/key.txt"));
         assert_eq!(config.python.as_deref(), Some("python3"));
-        assert_eq!(config.rex, RexMode::Never);
+        assert_eq!(config.terminal, TerminalMode::Never);
+    }
+
+    #[test]
+    fn legacy_rex_key_still_configures_terminal_mode() {
+        let temporary = tempdir().unwrap();
+        let file = temporary.path().join("bexe.toml");
+        write(&file, "rex = \"always\"\n");
+        let config = BexeConfig::load(&file).unwrap();
+        assert_eq!(config.terminal, TerminalMode::Always);
     }
 
     #[test]
@@ -613,7 +624,7 @@ rex = "never"
         assert_eq!(config.config_pattern, "basalt_config*.json");
         assert_eq!(config.api_key_file, root.join(".api-key"));
         assert_eq!(config.python, None);
-        assert_eq!(config.rex, RexMode::Auto);
+        assert_eq!(config.terminal, TerminalMode::Auto);
     }
 
     #[test]

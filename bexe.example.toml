@@ -11,4 +11,5 @@ api_key_file = ".api-key"
 
 # Basalt selects its own Python environment unless overridden.
 # python = "python3"
-rex = "auto"
+# Terminal status reporting (Rex and Orca): auto, always or never.
+terminal = "auto"

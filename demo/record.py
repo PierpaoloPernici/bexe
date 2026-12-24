@@ -85,7 +85,7 @@ def record(root, work):
     keyfile = work / "demo.key"
     keyfile.write_text(key)
     (work / "bexe.toml").write_text(
-        f'basalt_root = {json.dumps(str(root))}\napi_key_file = {json.dumps(str(keyfile))}\nrex = "never"\n'
+        f'basalt_root = {json.dumps(str(root))}\napi_key_file = {json.dumps(str(keyfile))}\nterminal = "never"\n'
     )
     command = [str(ROOT / "target/release/bexe"), "--config", "bexe.toml", "run", str(root / CONFIG),
                "--", "--host", "127.0.0.1", "--port", str(port), "--totals-file", "none"]
