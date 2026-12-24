@@ -11,6 +11,7 @@ Bexe is a lightweight terminal UI written in Rust for launching and monitoring [
 Browse configurations, preview model settings, launch inference servers and monitor live performance — all without leaving your terminal.
 
 - Interactive configuration picker
+- Crystallization, a persistent Home matrix for loading, placement and inference
 - Live prefill and decode throughput
 - GPU and VRAM monitoring
 - Real-time server logs and request statistics
@@ -98,6 +99,46 @@ During a session, the dashboard renders loading progress and active model status
 
 Bexe reads hardware data only from Basalt. Missing readings stay unavailable.
 
+### Crystallization
+
+Home opens with a faint hexagonal matrix. Six cells around the center form the
+Basalt mark. The matrix grows outward with the reported weight loading progress.
+A moving front without a percentage means progress is unknown. The center lights
+when Basalt confirms readiness. A new request takes priority over that transition.
+The idle layout stays still. Unloading dissolves the structure and a failed model
+briefly flashes red. Neither effect indicates a measured time remaining.
+
+Read the two labels above the matrix independently.
+
+- **Placement live** uses the displayed model's `/metrics` map. Copper indicates
+  VRAM, blue-grey a peer GPU, charcoal RAM and yellow file storage. A sample can
+  cover several layer-expert pairs or a range of weight bytes. Smaller windows
+  group adjacent samples and show a tier only when it has a majority. Mixed,
+  unknown and unsampled cells stay neutral. Request hit rates never determine placement.
+- **Routing aggregated** uses Basalt's MoE lookup rates. Orange intensity reflects
+  relative activity within a sample window. The pulse is an animation of those
+  rates. Individual flashes do not identify token events.
+- **Illustrative** marks prefill waves, Dense decode sweeps and fallback motion
+  when routing is missing. These indicate the execution phase. They do not
+  identify an executing layer or a measured expert. Missing placement remains neutral.
+
+When space permits, the footer shows model and memory details. KV usage counts
+tokens held by running requests. Capacity appears only when Basalt reports it.
+`KV config` is the declared cache format, independent of weight quantization.
+The matrix follows the displayed model even when overall throughput includes
+other loaded models.
+
+```sh
+bexe --no-animations
+bexe run basalt_config.json --ascii --no-animations -- --port 9000
+```
+
+`--no-animations` keeps measured updates and disables timed effects.
+`--ascii` replaces the Home matrix glyphs for fonts without hexagons.
+Both options belong before the forwarding separator. Bexe uses terminal color
+hints for RGB, indexed and basic palettes. Set `NO_COLOR=1` for monochrome.
+Animation frames run independently of HTTP polling and stop when Home is hidden.
+
 **Picker**
 
 | Key | Action |
@@ -123,10 +164,11 @@ using the configured `basalt_exe` and `python`. The verdict appears in the previ
 
 | Key | Action |
 | --- | --- |
-| `Tab` / `Shift+Tab` | Cycle **Logs → Stats → Hardware → Models → Logs**, in either direction |
+| `Tab` / `Shift+Tab` | Cycle **Home → Logs → Stats → Hardware → Models → Home**, in either direction |
+| `1`–`5` | Select Home, Logs, Stats, Hardware or Models |
 | Arrow keys in Hardware | Select the previous or next GPU |
 | `M` | Open **Models** directly |
-| `L` | Return to **Logs** from Hardware or Models. It toggles Logs and Stats elsewhere |
+| `L` | Return to **Logs** from Home, Hardware or Models. It toggles Logs and Stats elsewhere |
 | `↑` / `↓` | Scroll logs, or select a model in Models without contacting the server |
 | `PgUp` / `PgDn` | Scroll logs or the selected model's details |
 | `Home` | Jump to the oldest retained log line |

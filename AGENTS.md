@@ -58,6 +58,8 @@ dependencies. Introduce modules as their responsibilities become necessary.
 | `logs` | Collect both output streams and classify log records |
 | `app` | Own state and process input, lifecycle, log and telemetry events |
 | `tui` | Render screens and reusable widgets from application state |
+| `tui::home` | Resolve displayed model, lifecycle, telemetry sources and compact Home layout |
+| `tui::crystal` | Project placement samples and animate the persistent hexagonal matrix |
 | `tui::models` | Model list, selection, details and state-dependent command hints |
 | `platform` | Isolate necessary OS-specific operations |
 
@@ -70,7 +72,7 @@ streams while scrolling or waiting for HTTP. Avoid speculative abstractions.
 The picker launches a supervised Basalt session in the same terminal. The
 dashboard shows server logs, health and metrics. Ctrl+C requests shutdown,
 a second Ctrl+C forces it, and Enter returns to the picker after exit.
-Tab or Shift+Tab cycles Logs, Stats, Hardware and Models. L returns to Logs from Hardware or Models
+Tab or Shift+Tab cycles Home, Logs, Stats, Hardware and Models. L returns to Logs from Home, Hardware or Models
 and retains the Logs/Stats toggle elsewhere. Selection, scroll positions and
 log collection survive panel changes.
 Decode and prefill use the web console's live rates
@@ -147,10 +149,18 @@ character while searching. Respect `NO_COLOR` for verdict colors.
 | Requests | Active, queued and completed requests from `/metrics` |
 | Generation | Current tokens per second from `/metrics` |
 | GPU and VRAM | Per-device utilization and used/total memory from `/metrics` |
+| Home | Default tab showing weights or experts hex map, placement summary and live activity from `/metrics` |
 | Logs | Colorized server stdout and stderr with bounded scrollback |
 | Stats | Recent request table, token counts, last request, best rates and totals from `/metrics` |
 | Hardware | Arrow keys select a GPU. Show 60 seconds of load, power and temperature, plus memory, clocks, traffic, system and model weights from Basalt |
 | Models | Every model from `/v1/models`, live state, context, requests, errors and session-only controls |
+
+Home uses one Crystallization matrix from startup through unload. Label aggregated
+MoE routing separately from illustrative prefill and Dense execution. Unknown
+placement stays neutral. Use the actual map length and never infer residency
+from request hit rates. Only display KV capacity and loading percentages when
+reported. Keep animation timing independent of polling and stop ticks at idle.
+Support `--no-animations` and `--ascii` for the Home matrix.
 
 Use the effective API listener. Distinguish HTTP availability from model
 readiness using the health payload. Handle startup 503 responses, lazy loading,

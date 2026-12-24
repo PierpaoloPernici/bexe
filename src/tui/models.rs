@@ -120,7 +120,7 @@ fn status_style(state: ModelState, color: bool) -> Style {
         ModelState::Loading => theme::WARN,
         ModelState::Reading | ModelState::Generating => theme::ACCENT,
         ModelState::Asleep => theme::GLASS,
-        ModelState::ParkedInRam => theme::T_PEER,
+        ModelState::ParkedInRam => theme::FG_2,
         ModelState::Failed => theme::ERR,
         ModelState::Starting
         | ModelState::Unloaded
@@ -141,7 +141,8 @@ fn state_label(model: &Model, state: ModelState) -> String {
 fn state_icon(state: ModelState) -> &'static str {
     match state {
         ModelState::Loaded => "●",
-        ModelState::Loading | ModelState::Reading | ModelState::Generating => "◐",
+        ModelState::Loading => "⬡",
+        ModelState::Reading | ModelState::Generating => "⬢",
         ModelState::Asleep => "◐",
         ModelState::ParkedInRam => "◆",
         ModelState::Failed => "✗",
@@ -371,7 +372,8 @@ pub(super) fn draw(
             .filter(|health| {
                 health.loading && health.model.as_deref().is_none_or(|id| id == model.id)
             })
-            .and_then(|health| health.percent);
+            .and_then(|health| health.percent)
+            .filter(|v| (0.0..=100.0).contains(v));
         if let Some(percent) = percent {
             let width = usize::from(detail_area.width.saturating_sub(8)).max(1);
             let filled = (percent.clamp(0., 100.) * width as f64 / 100.).round() as usize;
@@ -478,7 +480,8 @@ pub(super) fn footer(
         }
     }
     actions.insert(0, ("↑↓", "Select"));
-    actions.push(("Tab", "Logs"));
+    actions.push(("Tab", "Home"));
+    actions.push(("Shift+Tab", "Hardware"));
     actions
 }
 #[cfg(test)]

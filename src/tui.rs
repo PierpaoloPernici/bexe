@@ -1,8 +1,9 @@
 //! Ratatui rendering and the interactive picker event loop.
 mod contours;
+mod crystal;
 mod hardware;
 mod history;
-
+mod home;
 mod models;
 mod session;
 mod shortcuts;
@@ -37,12 +38,46 @@ fn grouped(n: u64) -> String {
     digits
 }
 
+/// Rendering mode for the Home Crystallization matrix.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CrystalMode {
+    #[default]
+    Auto,
+    Large,
+    Compact,
+    Glyph,
+}
+
+/// Session display settings local to Bexe.
+#[derive(Clone, Copy, Default)]
+pub struct DisplayOptions {
+    pub ascii: bool,
+    pub no_animations: bool,
+    pub crystal_mode: CrystalMode,
+}
+
 /// Runs a single supervised Basalt dashboard session and returns its exit code.
 pub fn run_session(
     config: &BexeConfig,
     preview: &ConfigPreview,
     forwarded: &[OsString],
     reports: &mut TerminalReporter,
+) -> io::Result<i32> {
+    run_session_with_display(
+        config,
+        preview,
+        forwarded,
+        reports,
+        DisplayOptions::default(),
+    )
+}
+
+pub fn run_session_with_display(
+    config: &BexeConfig,
+    preview: &ConfigPreview,
+    forwarded: &[OsString],
+    reports: &mut TerminalReporter,
+    display: DisplayOptions,
 ) -> io::Result<i32> {
     let shutdown = crate::platform::Shutdown::new()?;
     let _session = TerminalSession::new()?;
@@ -57,6 +92,7 @@ pub fn run_session(
         &shutdown,
         reports,
         false,
+        display,
     )
 }
 
@@ -66,6 +102,15 @@ pub fn run(
     config: &BexeConfig,
     entries: Vec<DiscoveredConfig>,
     reports: &mut TerminalReporter,
+) -> io::Result<()> {
+    run_with_display(config, entries, reports, DisplayOptions::default())
+}
+
+pub fn run_with_display(
+    config: &BexeConfig,
+    entries: Vec<DiscoveredConfig>,
+    reports: &mut TerminalReporter,
+    display: DisplayOptions,
 ) -> io::Result<()> {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return Ok(());
@@ -78,18 +123,27 @@ pub fn run(
     let mut picker = Picker::new(entries);
     let (validation_tx, validation_rx) = std::sync::mpsc::channel();
     let mut jobs = ValidationJobs::new();
+    let mut dirty = true;
     loop {
         jobs.prune();
         while let Ok((path, revision, status)) = validation_rx.try_recv() {
+            dirty = true;
             picker.complete_validation(path, revision, status);
         }
-        terminal.draw(|frame| render(frame, &picker))?;
+        if dirty {
+            terminal.draw(|frame| {
+                render(frame, &picker);
+                theme::adapt(frame);
+            })?;
+            dirty = false;
+        }
         if !event::poll(std::time::Duration::from_millis(250))? {
             if shutdown.requested() {
                 return Ok(());
             }
             continue;
         }
+        dirty = true;
         if let Event::Key(key) = event::read()? {
             match picker.handle_key(key) {
                 PickerAction::Continue => {}
@@ -106,6 +160,7 @@ pub fn run(
                         &shutdown,
                         reports,
                         true,
+                        display,
                     )?;
                     if shutdown.requested() {
                         return Ok(());

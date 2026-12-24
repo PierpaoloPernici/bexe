@@ -24,17 +24,63 @@ pub struct Metrics {
     pub best: Best,
     pub hardware: Option<Hardware>,
     pub hardware_static: Option<HardwareStatic>,
+    pub experts_map: Option<ExpertsMap>,
+}
+
+#[derive(Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct ExpertsMap {
+    pub kind: Option<String>, // "weights" for dense, "experts" for MoE
+    pub total: Option<u64>,   // layer-expert pairs for MoE, bytes for dense
+    pub window_s: Option<f64>,
+    #[serde(deserialize_with = "map_samples")]
+    pub tier: Vec<u8>, // 0 = VRAM, 1 = Peer PCIe, 2 = CPU/RAM, 3 = SSD
+    #[serde(deserialize_with = "map_samples")]
+    pub routed: Vec<f64>, // lookups/sec per cell (MoE)
+    #[serde(deserialize_with = "map_samples")]
+    pub recent: Vec<f64>, // decayed recent lookups per cell (MoE)
+}
+
+// A null series means no samples, distinct from a series of measured zeros.
+fn map_samples<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<T>, D::Error> {
+    Ok(Option::<Vec<T>>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+#[derive(Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct Spill {
+    pub experts: Option<u64>,
+    pub bytes: Option<u64>,
 }
 
 #[derive(Default, Deserialize)]
 #[serde(default)]
 pub struct Live {
     pub state: Option<String>,
+    pub load: Option<Load>,
+    pub kv: Option<Kv>,
     pub models: Vec<ModelRun>,
     pub tok_s: Option<f64>,
     pub prefill_tok_s_mean: Option<f64>,
     pub queued: Option<u64>,
     pub slots: Option<Slots>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+pub struct Load {
+    pub kind: Option<String>,
+    pub percent: Option<f64>,
+    pub gib: Option<f64>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+pub struct Kv {
+    pub used_tokens: Option<u64>,
+    pub capacity_tokens: Option<u64>,
 }
 
 #[derive(Default, Deserialize)]
@@ -45,6 +91,11 @@ pub struct Engine {
     pub commit: Option<String>,
     pub gpu_weight_bytes: Option<u64>,
     pub host_weight_bytes: Option<u64>,
+    pub host_embedding_bytes: Option<u64>,
+    pub host_vision_bytes: Option<u64>,
+    pub expert_slots: Option<u64>,
+    pub expert_total: Option<u64>,
+    pub spill: Option<Spill>,
 }
 
 #[derive(Default, Deserialize)]
@@ -61,6 +112,9 @@ pub struct Request {
     pub reused: Option<u64>,
     pub prompt_ms: Option<f64>,
     pub output_tokens: Option<u64>,
+    pub hit_rate: Option<f64>,
+    pub pcie_share: Option<f64>,
+    pub ssd_share: Option<f64>,
 }
 
 impl Request {
@@ -614,5 +668,122 @@ mod tests {
         assert!(snapshot.models.is_none());
         let _ = requests.recv().unwrap();
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn deserializes_live_load_and_kv() {
+        let metrics: Metrics = serde_json::from_str(
+            r#"{"live":{
+                "load":{"kind":"weights","percent":42,"gib":12.3},
+                "kv":{"used_tokens":8192,"capacity_tokens":32768}
+            }}"#,
+        )
+        .unwrap();
+        let load = metrics.live.load.unwrap();
+        assert_eq!(load.kind.as_deref(), Some("weights"));
+        assert_eq!(load.percent, Some(42.0));
+        assert_eq!(load.gib, Some(12.3));
+        let kv = metrics.live.kv.unwrap();
+        assert_eq!(kv.used_tokens, Some(8192));
+        assert_eq!(kv.capacity_tokens, Some(32768));
+    }
+
+    #[test]
+    fn deserializes_optional_live_metrics_without_inventing_zeros() {
+        let metrics: Metrics = serde_json::from_str(
+            r#"{"live":{"load":{"kind":"wake"},"kv":{"used_tokens":0,"capacity_tokens":null}},
+                "experts_map":{"kind":"experts","tier":[1],"routed":null,"recent":[0]}}"#,
+        )
+        .unwrap();
+        let load = metrics.live.load.unwrap();
+        assert_eq!(load.kind.as_deref(), Some("wake"));
+        assert!(load.percent.is_none() && load.gib.is_none());
+        let kv = metrics.live.kv.unwrap();
+        assert_eq!(kv.used_tokens, Some(0));
+        assert!(kv.capacity_tokens.is_none());
+        let map = metrics.experts_map.unwrap();
+        assert!(map.routed.is_empty());
+        assert_eq!(map.recent, [0.0]);
+
+        let live: Live = serde_json::from_str(r#"{"load":null}"#).unwrap();
+        assert!(live.load.is_none() && live.kv.is_none());
+    }
+
+    #[test]
+    fn deserializes_dense_moe_and_empty_experts_metrics() {
+        let dense: Metrics = serde_json::from_str(
+            r#"{
+                "engine": {
+                    "gpu_weight_bytes": 17537523712,
+                    "host_weight_bytes": 2147483648,
+                    "host_embedding_bytes": 536870912,
+                    "host_vision_bytes": 268435456
+                },
+                "experts_map": {
+                    "kind": "weights",
+                    "total": 64,
+                    "window_s": 1.0,
+                    "tier": [0, 0, 2, 3],
+                    "routed": [],
+                    "recent": []
+                }
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(dense.engine.gpu_weight_bytes, Some(17_537_523_712));
+        assert_eq!(dense.engine.host_weight_bytes, Some(2_147_483_648));
+        assert_eq!(dense.engine.host_embedding_bytes, Some(536_870_912));
+        assert_eq!(dense.engine.host_vision_bytes, Some(268_435_456));
+        let map = dense.experts_map.unwrap();
+        assert_eq!(map.kind.as_deref(), Some("weights"));
+        assert_eq!(map.total, Some(64));
+        assert_eq!(map.tier, vec![0, 0, 2, 3]);
+        assert!(map.routed.is_empty());
+        assert!(map.recent.is_empty());
+
+        let moe: Metrics = serde_json::from_str(
+            r#"{
+                "engine": {
+                    "expert_slots": 256,
+                    "expert_total": 512,
+                    "spill": { "experts": 12, "bytes": 1073741824 }
+                },
+                "requests": [
+                    { "hit_rate": 0.72, "pcie_share": 0.15, "ssd_share": 0.05 }
+                ],
+                "experts_map": {
+                    "kind": "experts",
+                    "total": 512,
+                    "window_s": 2.0,
+                    "tier": [0, 1, 2, 3],
+                    "routed": [4.5, 1.0, 0.0, 2.5],
+                    "recent": [8.0, 2.0, 0.5, 1.5]
+                }
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(moe.engine.expert_slots, Some(256));
+        assert_eq!(moe.engine.expert_total, Some(512));
+        let spill = moe.engine.spill.unwrap();
+        assert_eq!(spill.experts, Some(12));
+        assert_eq!(spill.bytes, Some(1_073_741_824));
+        assert_eq!(moe.requests[0].hit_rate, Some(0.72));
+        assert_eq!(moe.requests[0].pcie_share, Some(0.15));
+        assert_eq!(moe.requests[0].ssd_share, Some(0.05));
+        let map = moe.experts_map.unwrap();
+        assert_eq!(map.kind.as_deref(), Some("experts"));
+        assert_eq!(map.window_s, Some(2.0));
+        assert_eq!(map.tier, vec![0, 1, 2, 3]);
+        assert_eq!(map.routed, vec![4.5, 1.0, 0.0, 2.5]);
+        assert_eq!(map.recent, vec![8.0, 2.0, 0.5, 1.5]);
+
+        let empty: Metrics = serde_json::from_str("{}").unwrap();
+        assert!(empty.experts_map.is_none());
+        assert!(empty.engine.host_embedding_bytes.is_none());
+        assert!(empty.engine.host_vision_bytes.is_none());
+        assert!(empty.engine.expert_slots.is_none());
+        assert!(empty.engine.expert_total.is_none());
+        assert!(empty.engine.spill.is_none());
+        assert!(empty.requests.is_empty());
     }
 }

@@ -6,13 +6,33 @@ use bexe::launcher;
 use bexe::models::api_key_configured;
 use bexe::platform;
 use bexe::tui;
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use std::error::Error;
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
+enum CliCrystalMode {
+    #[default]
+    Auto,
+    Large,
+    Compact,
+    Glyph,
+}
+
+impl From<CliCrystalMode> for tui::CrystalMode {
+    fn from(value: CliCrystalMode) -> Self {
+        match value {
+            CliCrystalMode::Auto => Self::Auto,
+            CliCrystalMode::Large => Self::Large,
+            CliCrystalMode::Compact => Self::Compact,
+            CliCrystalMode::Glyph => Self::Glyph,
+        }
+    }
+}
 
 #[derive(Debug, Parser)]
 #[command(
@@ -24,6 +44,18 @@ struct Cli {
     /// Bexe TOML configuration file.
     #[arg(long, global = true)]
     config: Option<PathBuf>,
+
+    /// Disable Home animations while retaining telemetry updates.
+    #[arg(long, global = true)]
+    no_animations: bool,
+
+    /// Use ASCII characters for the Home matrix.
+    #[arg(long, global = true)]
+    ascii: bool,
+
+    /// Rendering mode for the Home crystal matrix.
+    #[arg(long, global = true, value_enum, default_value_t = CliCrystalMode::Auto)]
+    crystal_mode: CliCrystalMode,
 
     #[command(subcommand)]
     command: Option<Command>,
@@ -68,6 +100,11 @@ fn main() -> ExitCode {
 }
 
 fn run(cli: Cli) -> Result<ExitCode, Box<dyn Error>> {
+    let display = tui::DisplayOptions {
+        ascii: cli.ascii,
+        no_animations: cli.no_animations,
+        crystal_mode: cli.crystal_mode.into(),
+    };
     match cli.command {
         Some(Command::List) => {
             list(cli.config)?;
@@ -76,7 +113,7 @@ fn run(cli: Cli) -> Result<ExitCode, Box<dyn Error>> {
         Some(Command::Run {
             basalt_config,
             forwarded,
-        }) => run_direct(cli.config, basalt_config, forwarded),
+        }) => run_direct(cli.config, basalt_config, forwarded, display),
         Some(Command::Init {
             basalt_root,
             local,
@@ -85,18 +122,21 @@ fn run(cli: Cli) -> Result<ExitCode, Box<dyn Error>> {
             init(basalt_root, local, force)?;
             Ok(ExitCode::SUCCESS)
         }
-        None => interactive(cli.config),
+        None => interactive(cli.config, display),
     }
 }
 
-fn interactive(config_path: Option<PathBuf>) -> Result<ExitCode, Box<dyn Error>> {
+fn interactive(
+    config_path: Option<PathBuf>,
+    display: tui::DisplayOptions,
+) -> Result<ExitCode, Box<dyn Error>> {
     let (config, entries) = load(config_path)?;
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         print_entries(&entries);
         return Ok(ExitCode::SUCCESS);
     }
     let mut reports = TerminalReporter::new(config.terminal, TerminalEnv::from_process());
-    tui::run(&config, entries, &mut reports)?;
+    tui::run_with_display(&config, entries, &mut reports, display)?;
     Ok(ExitCode::SUCCESS)
 }
 
@@ -104,13 +144,14 @@ fn run_direct(
     bexe_config_path: Option<PathBuf>,
     basalt_config: PathBuf,
     forwarded: Vec<OsString>,
+    display: tui::DisplayOptions,
 ) -> Result<ExitCode, Box<dyn Error>> {
     let config = load_config(bexe_config_path)?;
     let resolved = resolve_basalt_config(&config, &basalt_config);
     let preview = read_basalt_config(&resolved)?;
     let mut reports = TerminalReporter::new(config.terminal, TerminalEnv::from_process());
     let code = if io::stdin().is_terminal() && io::stdout().is_terminal() {
-        tui::run_session(&config, &preview, &forwarded, &mut reports)?
+        tui::run_session_with_display(&config, &preview, &forwarded, &mut reports, display)?
     } else {
         let shutdown = platform::Shutdown::new()?;
         launcher::run_plain(&config, &preview, &forwarded, &shutdown, &mut reports)?
@@ -450,6 +491,27 @@ mod tests {
     }
 
     #[test]
+    fn display_flags_stop_at_the_forwarding_boundary() {
+        let picker = Cli::try_parse_from(["bexe", "--no-animations", "--ascii"]).unwrap();
+        assert!(picker.ascii && picker.no_animations);
+        let direct = Cli::try_parse_from([
+            "bexe",
+            "run",
+            "model.json",
+            "--no-animations",
+            "--",
+            "--ascii",
+            "--no-animations",
+        ])
+        .unwrap();
+        assert!(direct.no_animations && !direct.ascii);
+        let Some(Command::Run { forwarded, .. }) = direct.command else {
+            panic!("expected run");
+        };
+        assert_eq!(forwarded, ["--ascii", "--no-animations"]);
+    }
+
+    #[test]
     fn parses_init_subcommand_flags() {
         let cli = Cli::try_parse_from(["bexe", "init"]).unwrap();
         assert!(matches!(
@@ -715,5 +777,25 @@ mod tests {
         assert_eq!(loaded.basalt_root, basalt_root);
         let prompt = String::from_utf8(output).unwrap();
         assert!(prompt.contains("Path to Basalt root ["));
+    }
+
+    #[test]
+    fn parses_crystal_mode_flag_and_default() {
+        let default_cli = Cli::try_parse_from(["bexe"]).unwrap();
+        assert_eq!(default_cli.crystal_mode, CliCrystalMode::Auto);
+        assert_eq!(
+            tui::CrystalMode::from(default_cli.crystal_mode),
+            tui::CrystalMode::Auto
+        );
+
+        for (arg, expected) in [
+            ("auto", tui::CrystalMode::Auto),
+            ("large", tui::CrystalMode::Large),
+            ("compact", tui::CrystalMode::Compact),
+            ("glyph", tui::CrystalMode::Glyph),
+        ] {
+            let cli = Cli::try_parse_from(["bexe", "--crystal-mode", arg]).unwrap();
+            assert_eq!(tui::CrystalMode::from(cli.crystal_mode), expected);
+        }
     }
 }

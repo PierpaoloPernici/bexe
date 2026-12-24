@@ -4,6 +4,9 @@
 
 ### Added
 
+- The Home tab shows a persistent hexagonal matrix during model loading, inference and unload. Placement and aggregated MoE routing use Basalt telemetry. Illustrative waves are labeled separately.
+- Use `--no-animations` to disable timed effects and `--ascii` for alternative matrix glyphs. Keys `1` through `5` select dashboard tabs directly.
+
 - Orca support in terminal integration: when Bexe runs inside Orca (`TERM_PROGRAM=Orca`), it emits the same OSC 2 titles and OSC 7501 status reports as inside Rex. Hosts are recognized case-insensitively.
 
 ### Changed

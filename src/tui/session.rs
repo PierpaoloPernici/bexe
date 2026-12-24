@@ -19,6 +19,7 @@ use std::{
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Panel {
     #[default]
+    Home,
     Logs,
     Stats,
     Hardware,
@@ -26,8 +27,10 @@ enum Panel {
 }
 
 struct View {
+    display: DisplayOptions,
     background: contours::Background,
     snapshot: Snapshot,
+    home_state: home::State,
     hardware_state: history::State,
     elapsed: u64,
     status: Option<String>,
@@ -51,8 +54,10 @@ struct View {
 impl Default for View {
     fn default() -> Self {
         Self {
+            display: DisplayOptions::default(),
             background: contours::Background::default(),
             snapshot: Snapshot::default(),
+            home_state: home::State::default(),
             hardware_state: history::State::default(),
             elapsed: 0,
             status: None,
@@ -75,6 +80,43 @@ impl Default for View {
     }
 }
 
+// Keep checking shutdown and worker channels independently of visible frame deadlines.
+const WORKER_POLL: Duration = Duration::from_millis(100);
+
+#[derive(Default)]
+struct Redraw {
+    last_frame: Option<Instant>,
+    log_count: usize,
+    progress: Option<String>,
+}
+
+impl Redraw {
+    fn due(&self, view: &View, logs: &Logs, now: Instant) -> bool {
+        self.last_frame.is_none()
+            || self.progress != logs.progress
+            || (self.log_count != logs.count
+                && (view.panel == Panel::Logs
+                    || view.status.is_some()
+                    || logs.generation != view.generation))
+            || self.wait(view, now).is_zero()
+    }
+
+    fn wait(&self, view: &View, now: Instant) -> Duration {
+        if view.panel == Panel::Home
+            && view.status.is_none()
+            && !view.display.no_animations
+            && let Some(last) = self.last_frame
+            && let Some(interval) = view.home_state.frame_interval()
+        {
+            return interval
+                .saturating_sub(now.saturating_duration_since(last))
+                .min(WORKER_POLL);
+        }
+        WORKER_POLL
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn run(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     config: &BexeConfig,
@@ -83,10 +125,12 @@ pub(super) fn run(
     shutdown: &platform::Shutdown,
     reports: &mut TerminalReporter,
     return_to_picker: bool,
+    display: DisplayOptions,
 ) -> io::Result<i32> {
     let logs = Arc::new(Mutex::new(Logs::default()));
     let (effective_host, effective_port) = launcher::effective_endpoint(preview, forwarded);
     let mut view = View {
+        display,
         effective_port: Some(effective_port.to_string()),
         return_to_picker,
         ..Default::default()
@@ -110,10 +154,15 @@ pub(super) fn run(
     let mut model_control =
         model_api::Controller::start(effective_host.as_deref(), effective_port, key.clone());
 
+    let mut redraw = Redraw::default();
+    let mut dirty = true;
     loop {
         if let Some(process) = server.as_mut() {
-            view.elapsed = start.elapsed().as_secs();
+            let elapsed = start.elapsed().as_secs();
+            dirty |= view.elapsed != elapsed;
+            view.elapsed = elapsed;
             if let Some(exit) = process.finished()? {
+                dirty = true;
                 let code = platform::exit_code(exit);
                 exit_code = code;
                 view.status = Some(if view.stopping || exit.success() {
@@ -129,6 +178,7 @@ pub(super) fn run(
                 view.snapshot = Snapshot::default();
                 reports.report_exit(code);
             } else if process.timed_out() || (shutdown.requested() && !view.stopping) {
+                dirty = true;
                 process.stop()?;
                 view.stopping = true;
                 model_control.stop();
@@ -138,6 +188,7 @@ pub(super) fn run(
             return Ok(exit_code);
         }
         if server.is_some() && monitor.is_none() && logs.lock().unwrap().ready {
+            dirty = true;
             reports.mark_ready();
             monitor = Some(Monitor::start(
                 effective_host.as_deref(),
@@ -146,6 +197,7 @@ pub(super) fn run(
             ));
         }
         if let Some(sample) = monitor.as_ref().and_then(Monitor::latest) {
+            dirty = true;
             if let Some(busy) = sample.busy() {
                 reports.mark_activity(busy);
             }
@@ -154,14 +206,17 @@ pub(super) fn run(
             view.snapshot = sample;
             view.confirm_model_command();
         }
+        let before = (view.pending_model.is_some(), view.model_notice.is_some());
         view.expire_model_command();
         view.expire_model_notice();
+        dirty |= before != (view.pending_model.is_some(), view.model_notice.is_some());
         if let Some(result) = model_control.poll()
             && view
                 .pending_model
                 .as_ref()
                 .is_some_and(|pending| pending.request_id == result.request_id)
         {
+            dirty = true;
             let action = view.pending_model.as_ref().map(|pending| pending.action);
             let model_id = view
                 .pending_model
@@ -189,16 +244,37 @@ pub(super) fn run(
                 }
             }
         }
-        terminal.draw(|frame| draw(frame, preview, &mut view, &logs.lock().unwrap()))?;
-        if !event::poll(Duration::from_millis(100))? {
+        let now = Instant::now();
+        if dirty || redraw.due(&view, &logs.lock().unwrap(), now) {
+            terminal.draw(|frame| {
+                {
+                    let logs = logs.lock().unwrap();
+                    redraw.log_count = logs.count;
+                    if redraw.progress != logs.progress {
+                        redraw.progress.clone_from(&logs.progress);
+                    }
+                    draw(frame, preview, &mut view, &logs);
+                }
+                theme::adapt(frame);
+            })?;
+            redraw.last_frame = Some(now);
+            dirty = false;
+        }
+        if !event::poll(redraw.wait(&view, Instant::now()))? {
             continue;
         }
-        let Event::Key(key) = event::read()? else {
-            continue;
+        let key = match event::read()? {
+            Event::Resize(..) => {
+                dirty = true;
+                continue;
+            }
+            Event::Key(key) => key,
+            _ => continue,
         };
         if key.kind == KeyEventKind::Release {
             continue;
         }
+        dirty = true;
         match key.code {
             KeyCode::Enter | KeyCode::Esc | KeyCode::Char('q') if server.is_none() => {
                 return Ok(exit_code);
@@ -352,14 +428,16 @@ impl View {
             KeyCode::Tab | KeyCode::BackTab if press && self.status.is_none() => {
                 let reverse = key.code == KeyCode::BackTab;
                 self.panel = match (self.panel, reverse) {
+                    (Panel::Home, false) => Panel::Logs,
                     (Panel::Logs, false) => Panel::Stats,
                     (Panel::Stats, false) => Panel::Hardware,
                     (Panel::Hardware, false) => Panel::Models,
-                    (Panel::Models, false) => Panel::Logs,
-                    (Panel::Logs, true) => Panel::Models,
-                    (Panel::Stats, true) => Panel::Logs,
+                    (Panel::Models, false) => Panel::Home,
+                    (Panel::Home, true) => Panel::Models,
                     (Panel::Models, true) => Panel::Hardware,
                     (Panel::Hardware, true) => Panel::Stats,
+                    (Panel::Stats, true) => Panel::Logs,
+                    (Panel::Logs, true) => Panel::Home,
                 };
                 None
             }
@@ -367,9 +445,19 @@ impl View {
                 self.panel = Panel::Models;
                 None
             }
+            KeyCode::Char(c @ '1'..='5') if press && plain && self.status.is_none() => {
+                self.panel = match c {
+                    '1' => Panel::Home,
+                    '2' => Panel::Logs,
+                    '3' => Panel::Stats,
+                    '4' => Panel::Hardware,
+                    _ => Panel::Models,
+                };
+                None
+            }
             KeyCode::Char('l' | 'L') if press && plain && self.status.is_none() => {
                 self.panel = match self.panel {
-                    Panel::Hardware | Panel::Models | Panel::Stats => Panel::Logs,
+                    Panel::Home | Panel::Hardware | Panel::Models | Panel::Stats => Panel::Logs,
                     Panel::Logs => Panel::Stats,
                 };
                 None
@@ -390,7 +478,7 @@ impl View {
                 }
                 None
             }
-            _ if self.panel == Panel::Stats => None,
+            _ if self.panel == Panel::Home || self.panel == Panel::Stats => None,
             KeyCode::Up if press || key.kind == KeyEventKind::Repeat => {
                 self.offset = self.offset.saturating_add(1);
                 None
@@ -558,6 +646,68 @@ fn dashboard_model(snapshot: &Snapshot) -> String {
     "Model unavailable".into()
 }
 
+fn home_context<'a>(
+    snapshot: &'a Snapshot,
+    preview: &'a ConfigPreview,
+    logs: &'a Logs,
+    pending: Option<&model_api::PendingCommand>,
+    display: DisplayOptions,
+) -> home::Context<'a> {
+    let models = snapshot.models.as_deref().unwrap_or_default();
+    let health = snapshot.health.as_ref();
+    let loading = models.iter().find(|m| m.status.value == "loading");
+    let health_id = health
+        .and_then(|h| h.model.as_deref())
+        .filter(|id| !id.is_empty());
+    let engine_id = snapshot
+        .metrics
+        .as_ref()
+        .and_then(|m| m.engine.model.as_deref())
+        .filter(|id| !id.is_empty());
+    let model_id = loading
+        .map(|m| m.id.as_str())
+        .or(health_id.filter(|_| health.is_some_and(|h| h.loading)))
+        .or(engine_id)
+        .or(health_id)
+        .or(match models {
+            [model] => Some(model.id.as_str()),
+            _ => None,
+        });
+    let current = models.iter().find(|m| Some(m.id.as_str()) == model_id);
+    let mut matches = preview
+        .models
+        .iter()
+        .filter(|m| model_id.is_some_and(|id| m.alias.as_deref().unwrap_or(&m.model) == id));
+    let kv_format = matches
+        .next()
+        .filter(|_| matches.next().is_none())
+        .and_then(|m| m.quantization.as_deref());
+    // The snapshots come from sequential HTTP calls. A model switch can
+    // straddle the calls, and pipe progress lines carry no model identifier.
+    let health =
+        health.filter(|_| health_id == model_id || (health_id.is_none() && models.len() <= 1));
+    let progress = logs.progress.as_deref().filter(|_| {
+        models.len() <= 1 && preview.models.len() <= 1 && health.is_none_or(|h| h.loading)
+    });
+    home::Context {
+        health,
+        progress,
+        ready: logs.ready,
+        unauthorized: snapshot.unauthorized,
+        ascii: display.ascii,
+        animate: !display.no_animations,
+        crystal_mode: display.crystal_mode,
+        unloading: pending.is_some_and(|p| {
+            p.action == model_api::Action::Unload && Some(p.model_id.as_str()) == model_id
+        }),
+        failed: current.is_some_and(|m| m.status.value == "failed"),
+        asleep: current.is_some_and(|m| m.asleep || m.parked_mib.is_some()),
+        loading: loading.is_some() || health.is_some_and(|h| h.loading),
+        model_id,
+        kv_format,
+    }
+}
+
 fn draw(frame: &mut Frame, preview: &ConfigPreview, view: &mut View, logs: &Logs) {
     let screen = frame.area();
     let color = std::env::var_os("NO_COLOR").is_none_or(|v| v.is_empty());
@@ -610,18 +760,45 @@ fn draw(frame: &mut Frame, preview: &ConfigPreview, view: &mut View, logs: &Logs
         && view.status.is_none();
     view.observe_gpu_count();
     let snapshot = &view.snapshot;
+    let ctx = home_context(
+        snapshot,
+        preview,
+        logs,
+        view.pending_model.as_ref(),
+        view.display,
+    );
     let state = view.status.clone().unwrap_or_else(|| {
         if view.stopping {
             "Stopping".into()
-        } else if completed {
+        } else if ctx.failed {
+            "Failed".into()
+        } else if ctx.unloading {
+            "Unloading".into()
+        } else if ctx.loading {
+            ctx.health
+                .filter(|h| h.loading)
+                .and_then(|h| h.percent)
+                .filter(|p| (0.0..=100.0).contains(p))
+                .map_or_else(|| "Loading".to_owned(), |p| format!("Loading {p:.0}%"))
+        } else if ctx.asleep {
+            "Asleep".into()
+        } else if completed && snapshot.health.is_none() {
             "Loaded".into()
         } else if !logs.ready {
             "Starting".into()
+        } else if ctx.health.is_none() && snapshot.health.is_some() {
+            "Status unavailable".into()
         } else {
             snapshot.state()
         }
     });
-    let model = dashboard_model(snapshot);
+    let model = if ctx.failed || ctx.asleep || ctx.unloading {
+        ctx.model_id
+            .map(str::to_owned)
+            .unwrap_or_else(|| dashboard_model(snapshot))
+    } else {
+        dashboard_model(snapshot)
+    };
     let sec = view.elapsed;
     let port = view
         .effective_port
@@ -827,20 +1004,25 @@ fn draw(frame: &mut Frame, preview: &ConfigPreview, view: &mut View, logs: &Logs
             muted
         }
     };
-    let mut tabs = vec![Span::styled(" Logs ", tab(Panel::Logs))];
-    if view.status.is_none() {
-        tabs.push(Span::styled(" Stats ", tab(Panel::Stats)));
-        tabs.push(Span::styled(" Hardware ", tab(Panel::Hardware)));
+    let tabs = if view.status.is_none() {
         let count = snapshot.models.as_ref().map_or(0, Vec::len);
-        tabs.push(Span::styled(
-            if count > 0 {
-                format!(" Models ({count}) ")
-            } else {
-                " Models ".into()
-            },
-            tab(Panel::Models),
-        ));
-    }
+        vec![
+            Span::styled(" Home ", tab(Panel::Home)),
+            Span::styled(" Logs ", tab(Panel::Logs)),
+            Span::styled(" Stats ", tab(Panel::Stats)),
+            Span::styled(" Hardware ", tab(Panel::Hardware)),
+            Span::styled(
+                if count > 0 {
+                    format!(" Models ({count}) ")
+                } else {
+                    " Models ".into()
+                },
+                tab(Panel::Models),
+            ),
+        ]
+    } else {
+        vec![Span::styled(" Logs ", tab(Panel::Logs))]
+    };
     let tabs = Line::from(tabs);
     let label_room = usize::from(body.width).saturating_sub(tabs.width());
     let tab_area = body;
@@ -867,7 +1049,18 @@ fn draw(frame: &mut Frame, preview: &ConfigPreview, view: &mut View, logs: &Logs
     } else {
         bold.add_modifier(Modifier::REVERSED)
     };
-    if view.panel == Panel::Models && view.status.is_none() {
+    if view.panel == Panel::Home && view.status.is_none() {
+        home::draw(
+            frame,
+            body,
+            snapshot.metrics.as_ref(),
+            ctx,
+            &mut view.home_state,
+            muted,
+            color,
+            Instant::now(),
+        );
+    } else if view.panel == Panel::Models && view.status.is_none() {
         let activity = snapshot
             .metrics
             .as_ref()
@@ -882,7 +1075,7 @@ fn draw(frame: &mut Frame, preview: &ConfigPreview, view: &mut View, logs: &Logs
             view.model_notice.as_ref(),
             snapshot.unauthorized,
             snapshot.health.as_ref(),
-            logs.progress.as_deref(),
+            ctx.progress,
             accent,
             muted,
             selected_style,
@@ -1031,6 +1224,7 @@ fn draw(frame: &mut Frame, preview: &ConfigPreview, view: &mut View, logs: &Logs
                 }
                 hint
             }
+            Panel::Home => vec![("Tab", "Logs"), ("Shift+Tab", "Models")],
             Panel::Stats => vec![("Tab", "Hardware"), ("Shift+Tab", "Logs")],
             Panel::Hardware => {
                 let mut hints = vec![("Tab", "Models"), ("Shift+Tab", "Stats")];
@@ -1041,7 +1235,7 @@ fn draw(frame: &mut Frame, preview: &ConfigPreview, view: &mut View, logs: &Logs
             }
             Panel::Logs => vec![
                 ("Tab", "Stats"),
-                ("M", "Models"),
+                ("Shift+Tab", "Home"),
                 ("↑↓", "Scroll"),
                 ("End", "Follow"),
                 ("Home", "Top"),
@@ -1066,7 +1260,7 @@ fn dashboard_status(mut state: String) -> (String, Color) {
     let (icon, color) = match state.split_whitespace().next().unwrap_or("") {
         "Loaded" | "Ready" => ("●", theme::ONLINE),
         "Asleep" => ("◌", theme::GLASS),
-        "Loading" | "Starting" | "Connecting" => ("◐", theme::WARN),
+        "Loading" | "Starting" | "Connecting" | "Unloading" => ("⬡", theme::WARN),
         "Generating" | "Reading" => ("●", theme::ACCENT),
         "Stopping" | "Warning" => ("◐", theme::WARN),
         "Failed" | "Error" => ("×", theme::ERR),
@@ -1179,6 +1373,74 @@ mod tests {
     use super::*;
 
     #[test]
+    fn redraw_waits_for_visible_changes_when_idle() {
+        let now = Instant::now();
+        let mut view = View::default();
+        let mut logs = Logs::default();
+        let mut redraw = Redraw::default();
+        assert!(redraw.due(&view, &logs, now));
+        redraw.last_frame = Some(now);
+        logs.push("background".into());
+        assert!(!redraw.due(&view, &logs, now + Duration::from_secs(2)));
+        view.panel = Panel::Logs;
+        assert!(redraw.due(&view, &logs, now));
+        redraw.log_count = logs.count;
+        assert!(!redraw.due(&view, &logs, now));
+        logs.push("[server] loading model weights 15%".into());
+        assert!(redraw.due(&view, &logs, now));
+    }
+
+    #[test]
+    fn home_tracks_only_the_shown_model_during_switches() {
+        let mut preview = preview();
+        preview.models[0].quantization = Some("int8".into());
+        let mut logs = Logs::default();
+        logs.push("[server] loading model weights 99%".into());
+        let pending = model_api::PendingCommand {
+            request_id: 1,
+            model_id: "old".into(),
+            action: model_api::Action::Unload,
+        };
+        let mut snapshot = Snapshot {
+            health: Some(crate::telemetry::Health {
+                loaded: true,
+                model: Some("old".into()),
+                ..Default::default()
+            }),
+            models: Some(vec![
+                live_model("old", "loaded"),
+                live_model("First configured", "loading"),
+            ]),
+            ..Default::default()
+        };
+        let ctx = home_context(
+            &snapshot,
+            &preview,
+            &logs,
+            Some(&pending),
+            DisplayOptions::default(),
+        );
+        assert_eq!(ctx.model_id, Some("First configured"));
+        assert!(ctx.loading && !ctx.unloading && ctx.health.is_none());
+        assert_eq!(ctx.kv_format, Some("int8"));
+        assert!(ctx.progress.is_none());
+        snapshot.models.as_mut().unwrap()[1].status.value = "failed".into();
+        let ctx = home_context(
+            &snapshot,
+            &preview,
+            &logs,
+            Some(&pending),
+            DisplayOptions::default(),
+        );
+        assert!(ctx.unloading && !ctx.failed);
+        assert!(ctx.kv_format.is_none());
+        snapshot.models.as_mut().unwrap().pop();
+        snapshot.models.as_mut().unwrap()[0].parked_mib = Some(0);
+        let ctx = home_context(&snapshot, &preview, &logs, None, DisplayOptions::default());
+        assert!(ctx.asleep && ctx.progress.is_none());
+    }
+
+    #[test]
     fn dashboard_icons_distinguish_states_without_color() {
         assert_eq!(dashboard_status("Ready".into()).1, theme::ONLINE);
         assert_eq!(dashboard_status("Loading 42%".into()).1, theme::WARN);
@@ -1186,7 +1448,7 @@ mod tests {
         for (state, expected) in [
             ("Ready", "● Ready"),
             ("generating", "● Generating"),
-            ("Loading 67%", "◐ Loading 67%"),
+            ("Loading 67%", "⬡ Loading 67%"),
             ("asleep", "◌ Asleep"),
             ("Unloaded", "○ Unloaded"),
             ("Failed (1)", "× Failed (1)"),
@@ -1235,19 +1497,77 @@ mod tests {
     #[test]
     fn three_panels_cycle_in_both_directions_and_direct_keys() {
         let mut view = View::default();
+        assert_eq!(view.panel, Panel::Home);
+        assert!(view.navigate(KeyCode::Up.into()).is_none());
+        assert_eq!(view.offset, 0);
         for (key, expected) in [
+            (KeyCode::Tab, Panel::Logs),
             (KeyCode::Tab, Panel::Stats),
             (KeyCode::Tab, Panel::Hardware),
             (KeyCode::Tab, Panel::Models),
-            (KeyCode::Tab, Panel::Logs),
+            (KeyCode::Tab, Panel::Home),
             (KeyCode::BackTab, Panel::Models),
+            (KeyCode::BackTab, Panel::Hardware),
+            (KeyCode::BackTab, Panel::Stats),
+            (KeyCode::BackTab, Panel::Logs),
+            (KeyCode::BackTab, Panel::Home),
+            (KeyCode::Char('l'), Panel::Logs),
             (KeyCode::Char('m'), Panel::Models),
             (KeyCode::Char('l'), Panel::Logs),
             (KeyCode::Char('l'), Panel::Stats),
             (KeyCode::Char('l'), Panel::Logs),
+            (KeyCode::Char('1'), Panel::Home),
+            (KeyCode::Char('2'), Panel::Logs),
+            (KeyCode::Char('3'), Panel::Stats),
+            (KeyCode::Char('4'), Panel::Hardware),
+            (KeyCode::Char('5'), Panel::Models),
         ] {
             assert!(view.navigate(key.into()).is_none());
             assert!(view.panel == expected);
+        }
+    }
+
+    #[test]
+    fn footer_hints_are_uniform_across_all_tabs() {
+        let mut t = Terminal::new(ratatui::backend::TestBackend::new(144, 30)).unwrap();
+        let preview = preview();
+        let logs = Logs::default();
+        let mut view = View::default();
+        for (panel, next, prev) in [
+            (Panel::Home, "Tab Logs", "Shift+Tab Models"),
+            (Panel::Logs, "Tab Stats", "Shift+Tab Home"),
+            (Panel::Stats, "Tab Hardware", "Shift+Tab Logs"),
+            (Panel::Hardware, "Tab Models", "Shift+Tab Stats"),
+            (Panel::Models, "Tab Home", "Shift+Tab Hardware"),
+        ] {
+            view.panel = panel;
+            t.draw(|f| draw(f, &preview, &mut view, &logs)).unwrap();
+            let text: String = t
+                .backend()
+                .buffer()
+                .content()
+                .chunks(144)
+                .map(|row| row.iter().map(|c| c.symbol()).collect::<String>())
+                .collect::<Vec<_>>()
+                .join("\n");
+            let footer_row = text
+                .lines()
+                .rev()
+                .find(|line| line.contains("Ctrl+C Stop"))
+                .expect("footer row");
+            assert!(footer_row.contains(next), "{panel:?}: {footer_row}");
+            assert!(footer_row.contains(prev), "{panel:?}: {footer_row}");
+            assert!(
+                !footer_row.contains("M Models"),
+                "{panel:?}: unexpected M Models in {footer_row}"
+            );
+            if panel == Panel::Home {
+                assert_eq!(
+                    footer_row.matches("Models").count(),
+                    1,
+                    "duplicate Models hint on Home: {footer_row}"
+                );
+            }
         }
     }
 
@@ -1446,10 +1766,13 @@ mod tests {
         view.panel = Panel::Logs;
         view.offset = 7;
         view.navigate(KeyCode::Tab.into());
+        assert_eq!(view.panel, Panel::Stats);
         view.navigate(KeyCode::Tab.into());
         assert_eq!(view.panel, Panel::Hardware);
         view.navigate(KeyCode::Tab.into());
         assert!(view.panel == Panel::Models);
+        view.navigate(KeyCode::Tab.into());
+        assert_eq!(view.panel, Panel::Home);
         view.navigate(KeyCode::Tab.into());
         assert!(view.panel == Panel::Logs);
         assert_eq!(view.offset, 7);
@@ -1463,7 +1786,10 @@ mod tests {
 
     #[test]
     fn switching_preserves_paused_logs() {
-        let mut view = View::default();
+        let mut view = View {
+            panel: Panel::Logs,
+            ..Default::default()
+        };
         view.navigate(KeyCode::PageUp.into());
         view.navigate(KeyCode::Char('l').into());
         view.navigate(KeyCode::End.into());
@@ -1532,6 +1858,7 @@ mod tests {
             serde_json::from_str(
                 r#"{
                     "engine":{"model":"Inkling 2 Mini"},
+                    "experts_map":{"kind":"weights","tier":[0,0,0,0]},
                     "live":{"state":"idle","slots":{"active":0}},
                     "hardware":{"gpus":[
                         {"util":0,"temp":31,"power":12,"power_limit":475,
@@ -1552,13 +1879,20 @@ mod tests {
             "REQUESTS",
             "GPU 0",
             "GPU 1",
+            " Home ",
             " Logs ",
             " Stats ",
             " Models (3) ",
             "Ctrl+C",
         ];
         let mut baseline = None;
-        for panel in [Panel::Logs, Panel::Stats, Panel::Hardware, Panel::Models] {
+        for panel in [
+            Panel::Home,
+            Panel::Logs,
+            Panel::Stats,
+            Panel::Hardware,
+            Panel::Models,
+        ] {
             view.panel = panel;
             let rows = render_rows(&mut terminal, &preview, &mut view, &logs);
             let current = positions(&rows, &anchors);
@@ -1572,6 +1906,23 @@ mod tests {
                 .position(|row| row.contains(" Models (3) "))
                 .unwrap();
             match panel {
+                Panel::Home => {
+                    assert!(
+                        rows[tab_y + 2].contains("TOPOLOGY"),
+                        "expected TOPOLOGY header on Home: {:?}",
+                        rows[tab_y + 2]
+                    );
+                    assert!(
+                        rows[tab_y + 3..].iter().any(|row| {
+                            row.contains('⬢')
+                                || row.contains('⬡')
+                                || row.contains('▀')
+                                || row.contains('▄')
+                                || row.contains('█')
+                        }),
+                        "expected hex map or half-block crystal glyphs on Home"
+                    );
+                }
                 Panel::Logs => {
                     let aligned = positions(&rows, &["DECODE", "[server]"]);
                     assert!(aligned.iter().all(Option::is_some), "{aligned:?}");
@@ -1625,6 +1976,7 @@ mod tests {
             "PREFILL",
             "GPU 0",
             "GPU 1",
+            " Home ",
             " Logs ",
             " Stats ",
             " Models (3) ",
@@ -1707,7 +2059,10 @@ mod tests {
             port: Some("9000".into()),
             models: vec![],
         };
-        let mut view = View::default();
+        let mut view = View {
+            panel: Panel::Logs,
+            ..Default::default()
+        };
         view.snapshot.metrics = Some(
             serde_json::from_str(
                 r#"{
@@ -1792,7 +2147,10 @@ mod tests {
     #[test]
     fn log_scrollbar_tracks_position_follow_and_exit() {
         let mut term = Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
-        let mut view = View::default();
+        let mut view = View {
+            panel: Panel::Logs,
+            ..Default::default()
+        };
         let mut logs = Logs::default();
         let preview = preview();
         let rows = render_rows(&mut term, &preview, &mut view, &logs);
@@ -1861,7 +2219,7 @@ mod tests {
         }
         let mut view = View {
             offset: 100,
-
+            panel: Panel::Logs,
             ..Default::default()
         };
         let preview = ConfigPreview {
