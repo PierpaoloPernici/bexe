@@ -137,18 +137,18 @@ pub(super) fn run(
         if shutdown.requested() && server.is_none() {
             return Ok(exit_code);
         }
-        let log_ready = {
-            let log = logs.lock().unwrap();
-            if server.is_some() && monitor.is_none() && log.ready {
-                monitor = Some(Monitor::start(
-                    effective_host.as_deref(),
-                    effective_port,
-                    key.clone(),
-                ));
-            }
-            log.ready
-        };
+        if server.is_some() && monitor.is_none() && logs.lock().unwrap().ready {
+            reports.mark_ready();
+            monitor = Some(Monitor::start(
+                effective_host.as_deref(),
+                effective_port,
+                key.clone(),
+            ));
+        }
         if let Some(sample) = monitor.as_ref().and_then(Monitor::latest) {
+            if let Some(busy) = sample.busy() {
+                reports.mark_activity(busy);
+            }
             view.hardware_state
                 .record(sample.metrics.as_ref(), Instant::now());
             view.snapshot = sample;
@@ -188,9 +188,6 @@ pub(super) fn run(
                     ));
                 }
             }
-        }
-        if log_ready || view.snapshot.health.as_ref().is_some_and(|h| h.loaded) {
-            reports.mark_ready();
         }
         terminal.draw(|frame| draw(frame, preview, &mut view, &logs.lock().unwrap()))?;
         if !event::poll(Duration::from_millis(100))? {

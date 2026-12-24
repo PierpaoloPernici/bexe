@@ -250,6 +250,42 @@ impl ModelActivity {
 }
 
 impl Snapshot {
+    /// Missing activity data leaves the terminal's previous state intact.
+    pub fn busy(&self) -> Option<bool> {
+        let active = |state: Option<&str>| {
+            matches!(
+                state,
+                Some("starting" | "loading" | "reading" | "generating")
+            )
+        };
+        if self
+            .health
+            .as_ref()
+            .is_some_and(|h| h.loading || h.status == "starting")
+            || self
+                .models
+                .iter()
+                .flatten()
+                .any(|m| active(Some(&m.status.value)) || m.running > Some(0) || m.queued > Some(0))
+        {
+            return Some(true);
+        }
+        let live = &self.metrics.as_ref()?.live;
+        let running = live.slots.as_ref().and_then(|s| s.active);
+        if active(live.state.as_deref())
+            || live.models.iter().any(|m| active(m.state.as_deref()))
+            || running > Some(0)
+            || live.queued > Some(0)
+        {
+            return Some(true);
+        }
+        match live.state.as_deref() {
+            Some("idle" | "asleep" | "unloaded") => Some(false),
+            None if running == Some(0) && live.queued == Some(0) => Some(false),
+            _ => None,
+        }
+    }
+
     pub fn state(&self) -> String {
         let Some(h) = &self.health else {
             return "Connecting".into();
@@ -353,6 +389,41 @@ impl Drop for Monitor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn activity_tracks_all_models_and_preserves_unknown_samples() {
+        let mut sample = Snapshot::default();
+        assert_eq!(sample.busy(), None);
+        for (live, expected) in [
+            (r#"{}"#, None),
+            (r#"{"queued":0}"#, None),
+            (r#"{"state":"idle"}"#, Some(false)),
+            (r#"{"state":"unloaded"}"#, Some(false)),
+            (r#"{"state":"reading"}"#, Some(true)),
+            (r#"{"state":"generating"}"#, Some(true)),
+            (r#"{"state":"idle","queued":1}"#, Some(true)),
+            (r#"{"slots":{"active":1}}"#, Some(true)),
+            (
+                r#"{"state":"idle","models":[{"state":"reading"}]}"#,
+                Some(true),
+            ),
+            (r#"{"slots":{"active":0},"queued":0}"#, Some(false)),
+        ] {
+            sample.metrics = Some(Metrics {
+                live: serde_json::from_str(live).unwrap(),
+                ..Default::default()
+            });
+            assert_eq!(sample.busy(), expected, "{live}");
+        }
+        sample.health = Some(Health {
+            loading: true,
+            ..Default::default()
+        });
+        assert_eq!(sample.busy(), Some(true));
+        sample.health = None;
+        sample.models = Some(serde_json::from_str(r#"[{"id":"b","running":1}]"#).unwrap());
+        assert_eq!(sample.busy(), Some(true));
+    }
+
     #[test]
     fn loading_is_distinct_from_ready() {
         let mut s = Snapshot {

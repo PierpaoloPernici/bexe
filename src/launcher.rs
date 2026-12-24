@@ -3,6 +3,7 @@
 use crate::config::{BexeConfig, ConfigPreview};
 use crate::integration::terminal::TerminalReporter;
 use crate::models::{api_key_configured, read_api_key};
+use crate::telemetry::Monitor;
 use crate::{
     logs::{self, Logs},
     platform,
@@ -148,6 +149,9 @@ pub fn run_plain(
         host.as_deref(),
         port,
         shutdown,
+        reports
+            .is_enabled()
+            .then(|| effective_api_key(config, forwarded)),
         reports,
         stdout,
         stderr,
@@ -161,6 +165,7 @@ fn run_plain_command<O, E, R>(
     host: Option<&str>,
     port: u16,
     shutdown: &platform::Shutdown,
+    mut monitor_key: Option<String>,
     reports: &mut TerminalReporter,
     stdout_out: Arc<Mutex<O>>,
     stderr_out: Arc<Mutex<E>>,
@@ -193,9 +198,20 @@ where
     let err_reader = forward_stream(child.stderr.take().unwrap(), stderr_out, ready.clone());
 
     let mut stopping: Option<Instant> = None;
+    let mut monitor = None;
     let status = loop {
         if ready.load(Ordering::Relaxed) {
             reports.write_mark_ready(osc_out);
+            if let Some(key) = monitor_key.take() {
+                monitor = Some(Monitor::start(host, port, key));
+            }
+            if let Some(busy) = monitor
+                .as_ref()
+                .and_then(Monitor::latest)
+                .and_then(|s| s.busy())
+            {
+                reports.write_mark_activity(osc_out, busy);
+            }
         }
         if let Some(status) = child.try_wait()? {
             break status;
@@ -532,6 +548,7 @@ mod tests {
         let shutdown = platform::Shutdown::new().unwrap();
         let make_env = |term: Option<&str>| TerminalEnv {
             term_program: term.map(str::to_owned),
+            stdout_is_terminal: true,
         };
 
         // Inside a supported terminal: emits starting, working, ready, stopped/done on exit 0.
@@ -549,6 +566,7 @@ mod tests {
             Some("0.0.0.0"),
             9000,
             &shutdown,
+            None,
             &mut reports,
             stdout.clone(),
             stderr.clone(),
@@ -577,6 +595,7 @@ mod tests {
             None,
             8080,
             &shutdown,
+            None,
             &mut reports,
             stdout,
             stderr,
@@ -596,6 +615,7 @@ mod tests {
             None,
             8080,
             &shutdown,
+            None,
             &mut reports,
             Arc::new(Mutex::new(Vec::new())),
             Arc::new(Mutex::new(Vec::new())),
@@ -619,6 +639,7 @@ mod tests {
             None,
             8080,
             &shutdown,
+            None,
             &mut reports,
             Arc::new(Mutex::new(Vec::new())),
             Arc::new(Mutex::new(Vec::new())),

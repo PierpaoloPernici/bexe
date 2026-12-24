@@ -129,9 +129,10 @@ character while searching. Respect `NO_COLOR` for verdict colors.
   commit credentials.
 - Inside a supported terminal (Rex, Orca), run in the current terminal without
   opening, closing or moving tabs or windows. Emit terminal control sequences
-  only inside a supported terminal, detected from `TERM_PROGRAM`.
+  only when stdout is a terminal and `TERM_PROGRAM` identifies a supported host.
 - Preserve OSC 2 titles and OSC 7501 reports with app ID `log` and Base64
-  UTF-8 messages. Report working during serving, done on success, idle on
+  UTF-8 messages. Report working during startup, loading and active or queued requests,
+  idle when Basalt reports no activity, done on success, idle on
   intentional interruption (130 or 143), and error on other failures.
 - Forward stop requests, reap the child, stop background tasks, restore the
   terminal on every exit path and propagate the server exit status locally.

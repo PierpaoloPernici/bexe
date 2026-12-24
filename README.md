@@ -198,11 +198,12 @@ Forwarded `--api-key-file` or `--api-key` overrides the configured key for both 
 
 Terminal integration is optional and runs strictly inside the current terminal. Bexe never opens, closes, or moves terminal tabs or windows.
 
-Supported hosts are detected from `TERM_PROGRAM`: `rex` and `Orca` (case-insensitive). Both parse the same OSC Program Status Protocol, so Bexe emits identical sequences in both. Control sequences are written only inside a recognized host and only when `terminal` is not `"never"`:
+Bexe recognizes Rex and Orca through `TERM_PROGRAM` (case-insensitive). Both use the same OSC Program Status Protocol. Bexe sends titles and status reports only when standard output is a terminal and reporting is enabled. Redirecting stdout to a file or pipe suppresses these sequences even with `terminal = "always"`.
 
 - **OSC 2 titles:** `basalt · starting`, `basalt · ready`, `basalt · stopped`, or `basalt · failed (<code>)`.
 - **OSC 7501 Program Status Protocol** (`app=log`, Base64 UTF-8 messages):
-  - `working` while serving on the effective address and port.
+  - `working` during startup, model loading, prompt processing, generation or queued requests.
+  - `idle` when Basalt reports no work. Missing activity data preserves the last status.
   - `done` when Basalt exits with code `0`.
   - `idle` on intentional interruption (exit codes `130` or `143`).
   - `error` on start failures or other non-zero exit codes.

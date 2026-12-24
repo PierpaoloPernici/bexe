@@ -5,7 +5,7 @@
 //! same wire format, so one reporter serves both.
 
 use crate::config::TerminalMode;
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
 
 pub const NAME: &str = "basalt";
 pub const APP_ID: &str = "log";
@@ -35,12 +35,14 @@ impl TerminalHost {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TerminalEnv {
     pub term_program: Option<String>,
+    pub stdout_is_terminal: bool,
 }
 
 impl TerminalEnv {
     pub fn from_process() -> Self {
         Self {
             term_program: std::env::var("TERM_PROGRAM").ok(),
+            stdout_is_terminal: io::stdout().is_terminal(),
         }
     }
 
@@ -51,10 +53,9 @@ impl TerminalEnv {
             .and_then(TerminalHost::from_term_program)
     }
 
-    /// Never emit terminal control sequences outside a recognized host or when
-    /// the integration is disabled.
+    /// A redirected stream can inherit TERM_PROGRAM from its parent shell.
     pub fn emit_sequences(&self, mode: TerminalMode) -> bool {
-        mode != TerminalMode::Never && self.host().is_some()
+        self.stdout_is_terminal && mode != TerminalMode::Never && self.host().is_some()
     }
 }
 
@@ -157,6 +158,8 @@ pub struct TerminalReporter {
     enabled: bool,
     last_title: Option<String>,
     ready_reported: bool,
+    // None outside a running session, so late samples cannot replace exit reports.
+    busy: Option<bool>,
 }
 
 impl TerminalReporter {
@@ -166,6 +169,7 @@ impl TerminalReporter {
             enabled,
             last_title: None,
             ready_reported: false,
+            busy: None,
         }
     }
 
@@ -174,6 +178,7 @@ impl TerminalReporter {
             enabled: false,
             last_title: None,
             ready_reported: false,
+            busy: None,
         }
     }
 
@@ -203,6 +208,7 @@ impl TerminalReporter {
 
     pub fn write_start_serving(&mut self, writer: &mut impl Write, host: Option<&str>, port: u16) {
         self.ready_reported = false;
+        self.busy = Some(true);
         self.last_title = None;
         self.write_title(writer, "starting");
         let msg = serving_message(host, port);
@@ -217,13 +223,27 @@ impl TerminalReporter {
         self.write_title(writer, "ready");
     }
 
+    pub fn write_mark_activity(&mut self, writer: &mut impl Write, busy: bool) {
+        if self.busy.is_none_or(|previous| previous == busy) {
+            return;
+        }
+        self.busy = Some(busy);
+        if busy {
+            self.write_status(writer, ReportStatus::Working, "server busy");
+        } else {
+            self.write_status(writer, ReportStatus::Idle, "waiting for requests");
+        }
+    }
+
     pub fn write_exit(&mut self, writer: &mut impl Write, code: i32) {
+        self.busy = None;
         let (title, status, msg) = exit_report(code);
         self.write_title(writer, &title);
         self.write_status(writer, status, &msg);
     }
 
     pub fn write_start_failure(&mut self, writer: &mut impl Write, err: &io::Error) {
+        self.busy = None;
         self.write_title(writer, "failed");
         let msg = format!("failed to start server: {err}");
         self.write_status(writer, ReportStatus::Error, &msg);
@@ -237,6 +257,10 @@ impl TerminalReporter {
     pub fn mark_ready(&mut self) {
         let mut stdout = io::stdout();
         self.write_mark_ready(&mut stdout);
+    }
+
+    pub fn mark_activity(&mut self, busy: bool) {
+        self.write_mark_activity(&mut io::stdout(), busy);
     }
 
     pub fn report_exit(&mut self, code: i32) {
@@ -257,6 +281,24 @@ mod tests {
     fn env(term_program: Option<&str>) -> TerminalEnv {
         TerminalEnv {
             term_program: term_program.map(str::to_owned),
+            stdout_is_terminal: true,
+        }
+    }
+
+    #[test]
+    fn redirected_stdout_suppresses_titles_and_status_reports() {
+        for host in ["rex", "Orca"] {
+            for mode in [TerminalMode::Auto, TerminalMode::Always] {
+                let mut redirected = env(Some(host));
+                redirected.stdout_is_terminal = false;
+                let mut reporter = TerminalReporter::new(mode, redirected);
+                let mut out = Vec::new();
+                reporter.write_start_serving(&mut out, None, 8080);
+                reporter.write_mark_ready(&mut out);
+                reporter.write_mark_activity(&mut out, false);
+                reporter.write_exit(&mut out, 0);
+                assert!(out.is_empty());
+            }
         }
     }
 
@@ -317,6 +359,29 @@ mod tests {
             text,
             "\x1b]2;basalt \u{00b7} starting\x07\x1b]2;basalt \u{00b7} ready\x07"
         );
+    }
+
+    #[test]
+    fn activity_only_changes_on_transitions_in_a_running_session() {
+        for host in ["rex", "Orca"] {
+            let mut reporter = TerminalReporter::new(TerminalMode::Auto, env(Some(host)));
+            let mut out = Vec::new();
+            for _ in 0..2 {
+                reporter.write_start_serving(&mut out, None, 8080);
+                reporter.write_mark_ready(&mut out);
+                out.clear();
+                for busy in [true, false, false, true, true, false] {
+                    reporter.write_mark_activity(&mut out, busy);
+                }
+                let idle = format_status(ReportStatus::Idle, "waiting for requests");
+                let working = format_status(ReportStatus::Working, "server busy");
+                assert_eq!(out, format!("{idle}{working}{idle}").as_bytes());
+                reporter.write_exit(&mut out, 0);
+                out.clear();
+                reporter.write_mark_activity(&mut out, true);
+                assert!(out.is_empty());
+            }
+        }
     }
 
     #[test]
