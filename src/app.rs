@@ -346,6 +346,13 @@ impl Picker {
             text.push_str(&preview.port.clone().unwrap_or_default().to_lowercase());
             for model in &preview.models {
                 text.push_str(&model.model.to_lowercase());
+                if let Some(base) = &model.base {
+                    text.push_str(&base.to_lowercase());
+                    text.push_str("adapter");
+                }
+                if let Some(adapter) = &model.adapter {
+                    text.push_str(&adapter.to_lowercase());
+                }
                 text.push_str(&model.alias.clone().unwrap_or_default().to_lowercase());
             }
         }
@@ -367,6 +374,7 @@ mod tests {
             models: vec![ModelPreview {
                 model: model.to_owned(),
                 base: None,
+                adapter: None,
                 alias: None,
                 context: Some("8192".to_owned()),
                 quantization: Some("fp16".to_owned()),
@@ -614,5 +622,36 @@ mod tests {
             PickerAction::Continue
         );
         assert!(picker.message().is_some());
+    }
+
+    #[test]
+    fn search_matches_adapter_keyword_base_and_path() {
+        let adapter_entry = DiscoveredConfig::Valid(ConfigPreview {
+            path: PathBuf::from("basalt_config.custom.json"),
+            host: Some("127.0.0.1".to_owned()),
+            port: Some("8080".to_owned()),
+            models: vec![ModelPreview {
+                model: "Qwen4".to_owned(),
+                base: Some("Qwen4".to_owned()),
+                adapter: Some("loras/pi/adapter_model.safetensors".to_owned()),
+                alias: Some("Qwen4-pi".to_owned()),
+                context: Some("8192".to_owned()),
+                quantization: Some("fp16".to_owned()),
+                devices: Some("0".to_owned()),
+            }],
+        });
+        let other = valid("basalt_config.plain.json", "plain.basalt");
+        for term in ["adapter", "qwen4", "lora"] {
+            let mut picker = Picker::new(vec![other.clone(), adapter_entry.clone()]);
+            picker.handle_key(key(KeyCode::Char('/')));
+            for ch in term.chars() {
+                picker.handle_key(key(KeyCode::Char(ch)));
+            }
+            assert_eq!(
+                picker.visible_indices(),
+                &[1],
+                "expected query {term:?} to match only adapter entry"
+            );
+        }
     }
 }

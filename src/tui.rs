@@ -758,6 +758,7 @@ mod tests {
             models: vec![ModelPreview {
                 model: "model.basalt".to_owned(),
                 base: None,
+                adapter: None,
                 alias: Some("Test model".to_owned()),
                 context: Some("8192".to_owned()),
                 quantization: Some("fp16".to_owned()),

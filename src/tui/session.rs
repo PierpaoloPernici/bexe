@@ -674,10 +674,13 @@ fn home_context<'a>(
             _ => None,
         });
     let current = models.iter().find(|m| Some(m.id.as_str()) == model_id);
-    let mut matches = preview
-        .models
-        .iter()
-        .filter(|m| model_id.is_some_and(|id| m.alias.as_deref().unwrap_or(&m.model) == id));
+    let mut matches = preview.models.iter().filter(|m| {
+        model_id.is_some_and(|id| match (&m.alias, &m.base) {
+            (Some(alias), _) => alias == id,
+            (None, Some(_)) => false,
+            (None, None) => m.model == id,
+        })
+    });
     let kv_format = matches
         .next()
         .filter(|_| matches.next().is_none())
@@ -1487,6 +1490,7 @@ mod tests {
             models: vec![crate::config::ModelPreview {
                 model: "first.basalt".into(),
                 base: None,
+                adapter: None,
                 alias: Some("First configured".into()),
                 context: None,
                 quantization: None,
@@ -2241,5 +2245,59 @@ mod tests {
                 .collect::<String>();
             assert!(text.contains(expected));
         }
+    }
+
+    #[test]
+    fn home_context_resolves_kv_format_for_base_and_aliased_adapter() {
+        let preview = ConfigPreview {
+            path: "config.json".into(),
+            host: None,
+            port: None,
+            models: vec![
+                crate::config::ModelPreview {
+                    model: "Qwen4".into(),
+                    base: None,
+                    adapter: None,
+                    alias: None,
+                    context: None,
+                    quantization: Some("q8_0".into()),
+                    devices: None,
+                },
+                crate::config::ModelPreview {
+                    model: "Qwen4".into(),
+                    base: Some("Qwen4".into()),
+                    adapter: Some("loras/unaliased.safetensors".into()),
+                    alias: None,
+                    context: None,
+                    quantization: Some("q4_0".into()),
+                    devices: None,
+                },
+                crate::config::ModelPreview {
+                    model: "Qwen4".into(),
+                    base: Some("Qwen4".into()),
+                    adapter: Some("loras/pi.safetensors".into()),
+                    alias: Some("Qwen4-pi".into()),
+                    context: None,
+                    quantization: Some("fp8".into()),
+                    devices: None,
+                },
+            ],
+        };
+        let logs = Logs::default();
+        let display = DisplayOptions::default();
+
+        let base_snapshot = Snapshot {
+            models: Some(vec![live_model("Qwen4", "ready")]),
+            ..Default::default()
+        };
+        let base_ctx = home_context(&base_snapshot, &preview, &logs, None, display);
+        assert_eq!(base_ctx.kv_format, Some("q8_0"));
+
+        let adapter_snapshot = Snapshot {
+            models: Some(vec![live_model("Qwen4-pi", "ready")]),
+            ..Default::default()
+        };
+        let adapter_ctx = home_context(&adapter_snapshot, &preview, &logs, None, display);
+        assert_eq!(adapter_ctx.kv_format, Some("fp8"));
     }
 }

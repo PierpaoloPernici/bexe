@@ -188,6 +188,8 @@ pub struct ModelPreview {
     pub model: String,
     /// The base entry's alias when this entry is an adapter of it.
     pub base: Option<String>,
+    /// Optional adapter file path for an adapter entry.
+    pub adapter: Option<String>,
     pub alias: Option<String>,
     pub context: Option<String>,
     pub quantization: Option<String>,
@@ -358,7 +360,13 @@ fn preview_from_value(value: &Value, path: &Path) -> Result<ConfigPreview, Confi
         .and_then(Value::as_array)
         .filter(|models| !models.is_empty())
         .ok_or_else(|| ConfigError::invalid(path, "\"models\" must be a non-empty array"))?;
+    let engine_context = engine
+        .get("max-context")
+        .and_then(|value| value_text(value));
+    let engine_kv = engine.get("kv").and_then(|value| value_text(value));
+    let engine_gpu = engine.get("gpu").and_then(|value| value_text(value));
     let mut previews = Vec::with_capacity(models.len());
+    let mut adapter_own = Vec::new();
     for (index, model) in models.iter().enumerate() {
         let object = model.as_object().ok_or_else(|| {
             ConfigError::invalid(path, format!("models[{index}] must be an object"))
@@ -374,7 +382,13 @@ fn preview_from_value(value: &Value, path: &Path) -> Result<ConfigPreview, Confi
             .and_then(|value| value.as_str())
             .filter(|name| !name.trim().is_empty());
         let (model_name, base_name) = match (model, base) {
-            (Some(name), _) => (name, None),
+            (Some(_), Some(_)) => {
+                return Err(ConfigError::invalid(
+                    path,
+                    format!("models[{index}] cannot set both model and base"),
+                ));
+            }
+            (Some(name), None) => (name, None),
             (None, Some(name)) => (name, Some(name.to_owned())),
             (None, None) => {
                 return Err(ConfigError::invalid(
@@ -383,14 +397,59 @@ fn preview_from_value(value: &Value, path: &Path) -> Result<ConfigPreview, Confi
                 ));
             }
         };
-        previews.push(ModelPreview {
-            model: model_name.to_owned(),
-            base: base_name,
-            alias: entry.get("alias").and_then(|value| value_text(value)),
-            context: setting_text(&entry, &engine, "max-context"),
-            quantization: setting_text(&entry, &engine, "kv"),
-            devices: setting_text(&entry, &engine, "gpu"),
+        let adapter = entry
+            .get("adapter")
+            .and_then(|value| value.as_str())
+            .filter(|name| !name.trim().is_empty())
+            .map(str::to_owned);
+        let own_context = entry.get("max-context").and_then(|value| value_text(value));
+        let own_kv = entry.get("kv").and_then(|value| value_text(value));
+        let own_gpu = entry.get("gpu").and_then(|value| value_text(value));
+        let alias = entry.get("alias").and_then(|value| value_text(value));
+        if base_name.is_some() {
+            adapter_own.push((index, own_context, own_kv, own_gpu));
+            previews.push(ModelPreview {
+                model: model_name.to_owned(),
+                base: base_name,
+                adapter,
+                alias,
+                context: None,
+                quantization: None,
+                devices: None,
+            });
+        } else {
+            previews.push(ModelPreview {
+                model: model_name.to_owned(),
+                base: None,
+                adapter,
+                alias,
+                context: own_context.or_else(|| engine_context.clone()),
+                quantization: own_kv.or_else(|| engine_kv.clone()),
+                devices: own_gpu.or_else(|| engine_gpu.clone()),
+            });
+        }
+    }
+    for (index, own_context, own_kv, own_gpu) in adapter_own {
+        let base_alias = previews[index].base.as_deref();
+        let mut matches = previews.iter().filter(|candidate| {
+            candidate.base.is_none() && candidate.alias.as_deref() == base_alias
         });
+        let (base_context, base_kv, base_gpu) = matches
+            .next()
+            .filter(|_| matches.next().is_none())
+            .map(|base| {
+                (
+                    base.context.clone(),
+                    base.quantization.clone(),
+                    base.devices.clone(),
+                )
+            })
+            .unwrap_or((None, None, None));
+        previews[index].context = own_context
+            .or(base_context)
+            .or_else(|| engine_context.clone());
+        previews[index].quantization = own_kv.or(base_kv).or_else(|| engine_kv.clone());
+        previews[index].devices = own_gpu.or(base_gpu).or_else(|| engine_gpu.clone());
     }
     Ok(ConfigPreview {
         path: path.to_path_buf(),
@@ -443,17 +502,6 @@ fn reject_api_keys(map: &Map<String, Value>, path: &Path) -> Result<(), ConfigEr
         ));
     }
     Ok(())
-}
-
-fn setting_text<'a>(
-    entry: &HashMap<String, &'a Value>,
-    shared: &HashMap<String, &'a Value>,
-    key: &str,
-) -> Option<String> {
-    entry
-        .get(key)
-        .or_else(|| shared.get(key))
-        .and_then(|value| value_text(value))
 }
 
 fn value_text(value: &Value) -> Option<String> {
@@ -597,6 +645,69 @@ terminal = "never"
         assert_eq!(adapted.alias.as_deref(), Some("Qwen4-pi"));
         assert_eq!(adapted.base.as_deref(), Some("Qwen4"));
         assert_eq!(adapted.model, "Qwen4");
+        assert_eq!(
+            adapted.adapter.as_deref(),
+            Some("loras/pi/adapter_model.safetensors")
+        );
+    }
+
+    #[test]
+    fn adapter_inherits_base_settings_and_allows_overrides() {
+        let temporary = tempdir().unwrap();
+        let file = temporary.path().join("basalt_config.adapter_inherit.json");
+        write(
+            &file,
+            r#"{
+              "version": 2,
+              "engine": { "max-context": 4096, "kv": "f16", "gpu": [0] },
+              "models": [
+                {
+                  "alias": "Qwen4",
+                  "model": "models/qwen4.basalt",
+                  "max-context": 16384,
+                  "kv": "q8_0",
+                  "gpu": [0, 1]
+                },
+                {
+                  "alias": "Qwen4-pi",
+                  "base": "Qwen4",
+                  "adapter": "loras/pi/adapter_model.safetensors",
+                  "kv": "q4_0"
+                }
+              ]
+            }"#,
+        );
+        let preview = read_basalt_config(&file).unwrap();
+        assert_eq!(preview.models.len(), 2);
+        let adapted = &preview.models[1];
+        assert_eq!(
+            adapted.adapter.as_deref(),
+            Some("loras/pi/adapter_model.safetensors")
+        );
+        assert_eq!(adapted.context.as_deref(), Some("16384"));
+        assert_eq!(adapted.quantization.as_deref(), Some("q4_0"));
+        assert_eq!(adapted.devices.as_deref(), Some("0,1"));
+    }
+
+    #[test]
+    fn rejects_entry_with_both_model_and_base() {
+        let temporary = tempdir().unwrap();
+        let file = temporary.path().join("basalt_config.both.json");
+        write(
+            &file,
+            r#"{
+              "version": 2,
+              "models": [
+                {
+                  "alias": "Bad",
+                  "model": "models/qwen4.basalt",
+                  "base": "Qwen4"
+                }
+              ]
+            }"#,
+        );
+        let error = read_basalt_config(&file).unwrap_err().to_string();
+        assert!(error.contains("cannot set both model and base"), "{error}");
     }
 
     #[test]
