@@ -121,7 +121,7 @@ impl Request {
     fn read_rate(&self) -> Option<f64> {
         let read = self.prompt_tokens?.checked_sub(self.reused?)?;
         let ms = self.prompt_ms?;
-        (read >= 512 && ms > 0.).then(|| read as f64 * 1000. / ms)
+        (read >= 512 && ms > 0.).then_some(read as f64 * 1000. / ms)
     }
 }
 
