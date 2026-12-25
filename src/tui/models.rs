@@ -14,6 +14,33 @@ use std::time::{Duration, Instant};
 
 const SUCCESS_NOTICE_TTL: Duration = Duration::from_secs(5);
 
+fn display_order(models: &[Model]) -> Vec<usize> {
+    let base_indices: Vec<usize> = models
+        .iter()
+        .enumerate()
+        .filter_map(|(i, model)| model.parent_model().is_none().then_some(i))
+        .collect();
+    let mut order = Vec::with_capacity(models.len());
+    let mut placed = vec![false; models.len()];
+    for &base_idx in &base_indices {
+        order.push(base_idx);
+        placed[base_idx] = true;
+        let base_id = models[base_idx].id.as_str();
+        for (i, model) in models.iter().enumerate() {
+            if !placed[i] && model.parent_model() == Some(base_id) {
+                order.push(i);
+                placed[i] = true;
+            }
+        }
+    }
+    for (i, is_placed) in placed.iter().enumerate() {
+        if !is_placed {
+            order.push(i);
+        }
+    }
+    order
+}
+
 #[derive(Default)]
 pub(super) struct State {
     selected_id: Option<String>,
@@ -30,24 +57,27 @@ impl State {
         {
             return;
         }
-        let old_index = self.selected_index(models);
-        self.selected_id = models
-            .get(old_index.unwrap_or(0))
-            .or_else(|| models.first())
-            .map(|model| model.id.clone());
+        let order = display_order(models);
+        let old_index = self.selected_index(models).unwrap_or(0);
+        self.selected_id = order
+            .get(old_index.min(order.len().saturating_sub(1)))
+            .or_else(|| order.first())
+            .map(|&raw_idx| models[raw_idx].id.clone());
         self.list_offset = 0;
         self.detail_offset = 0;
     }
 
     fn selected_index(&self, models: &[Model]) -> Option<usize> {
-        self.selected_id
-            .as_ref()
-            .and_then(|id| models.iter().position(|model| &model.id == id))
+        let id = self.selected_id.as_ref()?;
+        display_order(models)
+            .into_iter()
+            .position(|raw_idx| &models[raw_idx].id == id)
     }
 
     pub fn selected<'a>(&self, models: &'a [Model]) -> Option<&'a Model> {
-        let index = self.selected_index(models)?;
-        models.get(index)
+        let visual_index = self.selected_index(models)?;
+        let raw_index = *display_order(models).get(visual_index)?;
+        models.get(raw_index)
     }
 
     pub fn move_selection(&mut self, models: &[Model], delta: isize) {
@@ -56,13 +86,14 @@ impl State {
             self.detail_offset = 0;
             return;
         }
+        let order = display_order(models);
         let index = self.selected_index(models).unwrap_or(0);
         let next = if delta < 0 {
             index.saturating_sub(1)
         } else {
-            (index + 1).min(models.len() - 1)
+            (index + 1).min(order.len() - 1)
         };
-        self.selected_id = Some(models[next].id.clone());
+        self.selected_id = Some(models[order[next]].id.clone());
         self.detail_offset = 0;
     }
 
@@ -128,6 +159,26 @@ fn status_style(state: ModelState, color: bool) -> Style {
         | ModelState::Unknown => theme::FG_3,
     };
     Style::default().fg(color).add_modifier(Modifier::BOLD)
+}
+
+fn adapter_badge_style(state: ModelState, color: bool) -> Style {
+    let active = matches!(
+        state,
+        ModelState::Loaded | ModelState::Reading | ModelState::Generating
+    );
+    if !color {
+        if active {
+            Style::default().add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().add_modifier(Modifier::DIM)
+        }
+    } else if active {
+        Style::default()
+            .fg(theme::ACCENT)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(theme::FG_3)
+    }
 }
 
 fn state_label(model: &Model, state: ModelState) -> String {
@@ -248,44 +299,72 @@ pub(super) fn draw(
             );
         }
     };
+    let detail_heading = if state
+        .selected(models)
+        .is_some_and(|model| model.parent_model().is_some())
+    {
+        "SELECTED ADAPTER"
+    } else {
+        "SELECTED MODEL"
+    };
     heading(frame, list_panel, "MODELS");
-    heading(frame, detail_panel, "SELECTED MODEL");
+    heading(frame, detail_panel, detail_heading);
 
     let list_area = content_below_heading(list_panel);
     let initializing = health.is_some_and(|health| health.loading || health.status == "starting");
     let blocked =
         controls_blocked_with_initialization(models, activity, pending.is_some(), initializing);
+    let order = display_order(models);
     let status_width = (models
         .iter()
-        .map(|model| state_label(model, model.state(activity)).chars().count() + 2)
+        .map(|model| {
+            if model.parent_model().is_some() {
+                "adapter".len()
+            } else {
+                state_label(model, model.state(activity)).chars().count() + 2
+            }
+        })
         .max()
         .unwrap_or(10)
         .clamp(10, 22) as u16)
         .min(list_panel.width.saturating_sub(13).max(8));
     let selected_index = state.selected_index(models);
-    let rows = models.iter().enumerate().map(|(index, model)| {
+    let rows = order.iter().enumerate().map(|(visual_index, &raw_index)| {
+        let model = &models[raw_index];
         let model_state = model.state(activity);
-        let is_pending = pending.is_some_and(|pending| pending.model_id == model.id);
-        let label = if is_pending {
-            pending.unwrap().action.pending_label().to_owned()
+        let marker = selection_marker(selected_index == Some(visual_index), false, accent);
+        if model.parent_model().is_some() {
+            Row::new(vec![
+                Cell::from(Line::from(vec![
+                    marker,
+                    Span::styled("│ ", muted),
+                    Span::raw(model.id.as_str()),
+                ])),
+                Cell::from(Span::styled(
+                    "adapter",
+                    adapter_badge_style(model_state, color),
+                )),
+            ])
         } else {
-            state_label(model, model_state)
-        };
-        let style = if is_pending {
-            status_style(ModelState::Loading, color)
-        } else {
-            status_style(model_state, color)
-        };
-        Row::new(vec![
-            Cell::from(Line::from(vec![
-                selection_marker(selected_index == Some(index), false, accent),
-                Span::raw(model.id.as_str()),
-            ])),
-            Cell::from(Span::styled(
-                format!("{} {}", state_icon(model_state), label),
-                style,
-            )),
-        ])
+            let is_pending = pending.is_some_and(|pending| pending.model_id == model.id);
+            let label = if is_pending {
+                pending.unwrap().action.pending_label().to_owned()
+            } else {
+                state_label(model, model_state)
+            };
+            let style = if is_pending {
+                status_style(ModelState::Loading, color)
+            } else {
+                status_style(model_state, color)
+            };
+            Row::new(vec![
+                Cell::from(Line::from(vec![marker, Span::raw(model.id.as_str())])),
+                Cell::from(Span::styled(
+                    format!("{} {}", state_icon(model_state), label),
+                    style,
+                )),
+            ])
+        }
     });
     let table = Table::new(
         rows,
@@ -309,7 +388,9 @@ pub(super) fn draw(
         return false;
     }
     let model_state = model.state(activity);
-    let is_pending = pending.filter(|pending| pending.model_id == model.id);
+    let is_pending = pending.filter(|pending| {
+        pending.model_id == model.id || model.parent_model() == Some(pending.model_id.as_str())
+    });
     let status_text = is_pending
         .map(|pending| pending.action.pending_label().to_owned())
         .unwrap_or_else(|| state_label(model, model_state));
@@ -327,7 +408,30 @@ pub(super) fn draw(
         ),
         Line::default(),
     ];
-    if let Some(half) = detail_width_columns(detail_area.width) {
+    let columns = detail_width_columns(detail_area.width);
+    if let Some(parent) = model.parent_model() {
+        if let Some(half) = columns {
+            lines.push(Line::from(vec![
+                Span::styled(format!("{:<half$}", "BASE MODEL"), muted),
+                Span::styled("TYPE", muted),
+            ]));
+            lines.push(Line::from(vec![
+                Span::raw(format!("{parent:<half$}")),
+                Span::styled("Adapter", adapter_badge_style(model_state, color)),
+            ]));
+        } else {
+            lines.push(Line::from(vec![
+                Span::styled("BASE    ", muted),
+                Span::raw(parent),
+            ]));
+            lines.push(Line::from(vec![
+                Span::styled("TYPE    ", muted),
+                Span::styled("Adapter", adapter_badge_style(model_state, color)),
+            ]));
+        }
+        lines.push(Line::default());
+    }
+    if let Some(half) = columns {
         lines.push(Line::from(vec![
             Span::styled(format!("{:<half$}", "STATUS"), muted),
             Span::styled("CONTEXT", muted),
@@ -364,13 +468,29 @@ pub(super) fn draw(
             Span::raw(number(queued)),
         ]));
     }
+    if model.parent_model().is_none() {
+        let adapters: Vec<&str> = models
+            .iter()
+            .filter(|m| m.parent_model() == Some(model.id.as_str()))
+            .map(|m| m.id.as_str())
+            .collect();
+        if !adapters.is_empty() {
+            lines.push(Line::default());
+            lines.push(Line::styled("ADAPTERS", muted));
+            lines.push(Line::raw(adapters.join(", ")));
+        }
+    }
     lines.push(Line::default());
 
     // Fixed slots: progress first, then one contextual message (notice, error or reason).
     lines.push(if model_state == ModelState::Loading {
         let percent = health
             .filter(|health| {
-                health.loading && health.model.as_deref().is_none_or(|id| id == model.id)
+                health.loading
+                    && health
+                        .model
+                        .as_deref()
+                        .is_none_or(|id| id == model.id || model.parent_model() == Some(id))
             })
             .and_then(|health| health.percent)
             .filter(|v| (0.0..=100.0).contains(v));
@@ -907,5 +1027,199 @@ mod tests {
             text.contains("Adapter on Qwen4 — manage via base model"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn adapters_group_under_base_model_and_navigate_in_display_order() {
+        let mut adapter = model("AdapterA1", "loaded");
+        adapter.parent = Some("BaseA".into());
+        let mut orphan = model("OrphanAdapter", "unloaded");
+        orphan.parent = Some("MissingBase".into());
+        let models = vec![
+            model("BaseA", "loaded"),
+            model("BaseB", "unloaded"),
+            adapter.clone(),
+            orphan.clone(),
+        ];
+
+        let ordered_ids: Vec<&str> = display_order(&models)
+            .into_iter()
+            .map(|idx| models[idx].id.as_str())
+            .collect();
+        assert_eq!(
+            ordered_ids,
+            vec!["BaseA", "AdapterA1", "BaseB", "OrphanAdapter"]
+        );
+
+        let mut state = State::default();
+        state.sync(&models);
+        assert_eq!(state.selected(&models).unwrap().id, "BaseA");
+        assert_eq!(state.selected_index(&models), Some(0));
+
+        state.move_selection(&models, 1);
+        assert_eq!(state.selected(&models).unwrap().id, "AdapterA1");
+        assert_eq!(state.selected_index(&models), Some(1));
+
+        state.move_selection(&models, 1);
+        assert_eq!(state.selected(&models).unwrap().id, "BaseB");
+        assert_eq!(state.selected_index(&models), Some(2));
+
+        state.move_selection(&models, 1);
+        assert_eq!(state.selected(&models).unwrap().id, "OrphanAdapter");
+        assert_eq!(state.selected_index(&models), Some(3));
+
+        state.move_selection(&models, -1);
+        assert_eq!(state.selected(&models).unwrap().id, "BaseB");
+
+        let reordered = vec![
+            orphan,
+            model("BaseB", "unloaded"),
+            adapter,
+            model("BaseA", "loaded"),
+        ];
+        state.sync(&reordered);
+        assert_eq!(state.selected(&reordered).unwrap().id, "BaseB");
+        assert_eq!(state.selected_index(&reordered), Some(0));
+    }
+
+    #[test]
+    fn adapter_rows_render_indented_with_adapter_badge_and_detail_metadata() {
+        let mut adapter_pi = model("Qwen4-pi", "loaded");
+        adapter_pi.parent = Some("Qwen4".into());
+        let mut adapter_hermes = model("Qwen4-hermes", "loaded");
+        adapter_hermes.parent = Some("Qwen4".into());
+        let models = vec![model("Qwen4", "loaded"), adapter_pi, adapter_hermes];
+
+        let render_rows =
+            |width: u16, height: u16, state: &mut State, pending: Option<&PendingCommand>| {
+                let backend = TestBackend::new(width, height);
+                let mut terminal = Terminal::new(backend).unwrap();
+                terminal
+                    .draw(|frame| {
+                        draw(
+                            frame,
+                            frame.area(),
+                            Some(&models),
+                            None,
+                            state,
+                            pending,
+                            None,
+                            false,
+                            None,
+                            None,
+                            Style::default(),
+                            Style::default(),
+                            Style::default(),
+                            true,
+                        );
+                    })
+                    .unwrap();
+                let buffer = terminal.backend().buffer();
+                (0..height)
+                    .map(|y| {
+                        (0..width)
+                            .map(|x| buffer[(x, y)].symbol())
+                            .collect::<String>()
+                            .trim_end()
+                            .to_owned()
+                    })
+                    .collect::<Vec<String>>()
+            };
+
+        for (width, height) in [(120, 30), (80, 22)] {
+            let mut state = State::default();
+            state.sync(&models);
+
+            let base_rows = render_rows(width, height, &mut state, None);
+            let base_text = base_rows.join("\n");
+            assert!(
+                base_rows.iter().any(|row| row.contains("│ Qwen4-pi")),
+                "{width}x{height}:\n{base_text}"
+            );
+            assert!(
+                base_rows.iter().any(|row| row.contains("adapter")),
+                "{width}x{height}:\n{base_text}"
+            );
+            assert!(
+                base_rows
+                    .iter()
+                    .any(|row| row.contains("Qwen4") && row.contains("Loaded")),
+                "{width}x{height}:\n{base_text}"
+            );
+            assert!(
+                base_text.contains("SELECTED MODEL"),
+                "{width}x{height}:\n{base_text}"
+            );
+            assert!(
+                base_text.contains("ADAPTERS") && base_text.contains("Qwen4-pi, Qwen4-hermes"),
+                "{width}x{height}:\n{base_text}"
+            );
+
+            state.move_selection(&models, 1);
+            assert_eq!(state.selected(&models).unwrap().id, "Qwen4-pi");
+
+            let adapter_rows = render_rows(width, height, &mut state, None);
+            let adapter_text = adapter_rows.join("\n");
+            assert!(
+                adapter_text.contains("SELECTED ADAPTER"),
+                "{width}x{height}:\n{adapter_text}"
+            );
+            assert!(
+                adapter_rows
+                    .iter()
+                    .any(|row| row.contains("BASE MODEL") && row.contains("TYPE")),
+                "{width}x{height}:\n{adapter_text}"
+            );
+            assert!(
+                adapter_rows
+                    .iter()
+                    .any(|row| row.contains("Qwen4") && row.contains("Adapter")),
+                "{width}x{height}:\n{adapter_text}"
+            );
+            if width >= 90 {
+                assert!(
+                    adapter_text.contains("Adapter on Qwen4 — manage via base model"),
+                    "{width}x{height}:\n{adapter_text}"
+                );
+            } else {
+                state.page_detail(1);
+                let scrolled_text = render_rows(width, height, &mut state, None).join("\n");
+                assert!(
+                    scrolled_text.contains("Adapter on Qwen4 — manage via base model"),
+                    "{width}x{height}:\n{scrolled_text}"
+                );
+                state.home_detail();
+            }
+
+            let pending = PendingCommand {
+                request_id: 1,
+                model_id: "Qwen4".into(),
+                action: Action::Sleep,
+            };
+            let pending_rows = render_rows(width, height, &mut state, Some(&pending));
+            let pending_text = pending_rows.join("\n");
+            assert!(
+                pending_text.contains("Sleeping…"),
+                "{width}x{height}:\n{pending_text}"
+            );
+        }
+    }
+
+    #[test]
+    fn adapter_badge_style_respects_loaded_state_and_no_color() {
+        let active_colored = adapter_badge_style(ModelState::Loaded, true);
+        assert_eq!(active_colored.fg, Some(theme::ACCENT));
+        assert!(active_colored.add_modifier.contains(Modifier::BOLD));
+
+        let unloaded_colored = adapter_badge_style(ModelState::Unloaded, true);
+        assert_eq!(unloaded_colored.fg, Some(theme::FG_3));
+
+        let active_plain = adapter_badge_style(ModelState::Loaded, false);
+        assert!(active_plain.fg.is_none());
+        assert!(active_plain.add_modifier.contains(Modifier::BOLD));
+
+        let unloaded_plain = adapter_badge_style(ModelState::Unloaded, false);
+        assert!(unloaded_plain.fg.is_none());
+        assert!(unloaded_plain.add_modifier.contains(Modifier::DIM));
     }
 }

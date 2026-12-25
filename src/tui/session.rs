@@ -620,10 +620,20 @@ fn dashboard_model(snapshot: &Snapshot) -> String {
         {
             return engine.to_owned();
         }
-        if loaded.len() == 1 {
-            return loaded[0].id.clone();
+        let loaded_bases: Vec<_> = loaded
+            .iter()
+            .copied()
+            .filter(|model| model.parent_model().is_none())
+            .collect();
+        let display_loaded = if loaded_bases.is_empty() {
+            &loaded
+        } else {
+            &loaded_bases
+        };
+        if display_loaded.len() == 1 {
+            return display_loaded[0].id.clone();
         }
-        return format!("{} models loaded", loaded.len());
+        return format!("{} models loaded", display_loaded.len());
     }
     if let Some(engine) = snapshot
         .metrics
@@ -655,7 +665,17 @@ fn home_context<'a>(
 ) -> home::Context<'a> {
     let models = snapshot.models.as_deref().unwrap_or_default();
     let health = snapshot.health.as_ref();
-    let loading = models.iter().find(|m| m.status.value == "loading");
+    let loading = models
+        .iter()
+        .find(|m| m.parent_model().is_none() && m.status.value == "loading")
+        .or_else(|| models.iter().find(|m| m.status.value == "loading"));
+    let base_models: Vec<_> = models
+        .iter()
+        .filter(|m| m.parent_model().is_none())
+        .collect();
+    let single_reported_base =
+        base_models.len() <= 1 && (base_models.len() == 1 || models.len() <= 1);
+    let single_preview_base = preview.models.iter().filter(|m| m.base.is_none()).count() <= 1;
     let health_id = health
         .and_then(|h| h.model.as_deref())
         .filter(|id| !id.is_empty());
@@ -669,9 +689,12 @@ fn home_context<'a>(
         .or(health_id.filter(|_| health.is_some_and(|h| h.loading)))
         .or(engine_id)
         .or(health_id)
-        .or(match models {
-            [model] => Some(model.id.as_str()),
-            _ => None,
+        .or(match base_models.as_slice() {
+            [base] => Some(base.id.as_str()),
+            _ => match models {
+                [model] => Some(model.id.as_str()),
+                _ => None,
+            },
         });
     let current = models.iter().find(|m| Some(m.id.as_str()) == model_id);
     let mut matches = preview.models.iter().filter(|m| {
@@ -688,9 +711,9 @@ fn home_context<'a>(
     // The snapshots come from sequential HTTP calls. A model switch can
     // straddle the calls, and pipe progress lines carry no model identifier.
     let health =
-        health.filter(|_| health_id == model_id || (health_id.is_none() && models.len() <= 1));
+        health.filter(|_| health_id == model_id || (health_id.is_none() && single_reported_base));
     let progress = logs.progress.as_deref().filter(|_| {
-        models.len() <= 1 && preview.models.len() <= 1 && health.is_none_or(|h| h.loading)
+        single_reported_base && single_preview_base && health.is_none_or(|h| h.loading)
     });
     home::Context {
         health,
@@ -2299,5 +2322,117 @@ mod tests {
         };
         let adapter_ctx = home_context(&adapter_snapshot, &preview, &logs, None, display);
         assert_eq!(adapter_ctx.kv_format, Some("fp8"));
+    }
+
+    #[test]
+    fn dashboard_model_counts_base_models_excluding_adapters() {
+        let mut pi = live_model("Qwen4-pi", "loaded");
+        pi.parent = Some("Qwen4".into());
+        let mut hermes = live_model("Qwen4-hermes", "loaded");
+        hermes.parent = Some("Qwen4".into());
+
+        let snapshot = Snapshot {
+            models: Some(vec![live_model("Qwen4", "loaded"), pi, hermes]),
+            ..Default::default()
+        };
+        assert_eq!(dashboard_model(&snapshot), "Qwen4");
+
+        let two_bases = Snapshot {
+            models: Some(vec![
+                live_model("Qwen4", "loaded"),
+                live_model("Llama4", "loaded"),
+            ]),
+            ..Default::default()
+        };
+        assert_eq!(dashboard_model(&two_bases), "2 models loaded");
+    }
+
+    #[test]
+    fn home_context_treats_single_base_with_adapters_as_single_engine() {
+        let preview = ConfigPreview {
+            path: "config.json".into(),
+            host: None,
+            port: None,
+            models: vec![
+                crate::config::ModelPreview {
+                    model: "Qwen4".into(),
+                    base: None,
+                    adapter: None,
+                    alias: None,
+                    context: None,
+                    quantization: Some("q8_0".into()),
+                    devices: None,
+                },
+                crate::config::ModelPreview {
+                    model: "Qwen4".into(),
+                    base: Some("Qwen4".into()),
+                    adapter: Some("loras/pi.safetensors".into()),
+                    alias: Some("Qwen4-pi".into()),
+                    context: None,
+                    quantization: None,
+                    devices: None,
+                },
+                crate::config::ModelPreview {
+                    model: "Qwen4".into(),
+                    base: Some("Qwen4".into()),
+                    adapter: Some("loras/hermes.safetensors".into()),
+                    alias: Some("Qwen4-hermes".into()),
+                    context: None,
+                    quantization: None,
+                    devices: None,
+                },
+            ],
+        };
+        let mut logs = Logs::default();
+        logs.push("[server] loading model weights 42%".into());
+        let mut pi = live_model("Qwen4-pi", "loading");
+        pi.parent = Some("Qwen4".into());
+        let mut hermes = live_model("Qwen4-hermes", "unloaded");
+        hermes.parent = Some("Qwen4".into());
+
+        let loading_snapshot = Snapshot {
+            health: Some(crate::telemetry::Health {
+                loading: true,
+                percent: Some(42.0),
+                ..Default::default()
+            }),
+            models: Some(vec![
+                live_model("Qwen4", "loading"),
+                pi.clone(),
+                hermes.clone(),
+            ]),
+            ..Default::default()
+        };
+        let ctx = home_context(
+            &loading_snapshot,
+            &preview,
+            &logs,
+            None,
+            DisplayOptions::default(),
+        );
+        assert_eq!(ctx.model_id, Some("Qwen4"));
+        assert!(ctx.health.is_some());
+        assert_eq!(ctx.progress, Some("[server] loading model weights 42%"));
+
+        pi.status.value = "loaded".into();
+        hermes.status.value = "loaded".into();
+        let ready_snapshot = Snapshot {
+            health: Some(crate::telemetry::Health {
+                loaded: true,
+                ..Default::default()
+            }),
+            models: Some(vec![live_model("Qwen4", "loaded"), pi, hermes]),
+            ..Default::default()
+        };
+        let ctx = home_context(
+            &ready_snapshot,
+            &preview,
+            &logs,
+            None,
+            DisplayOptions::default(),
+        );
+        assert_eq!(ctx.model_id, Some("Qwen4"));
+        assert!(ctx.health.is_some());
+        assert!(ctx.progress.is_none());
     }
 }
