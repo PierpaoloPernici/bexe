@@ -24,6 +24,10 @@ describe planned behavior. Keep the roadmap current as features ship.
 - Update `CHANGELOG.md` under `## Unreleased` in the same change/commit for
   every user-facing change (features, behavior changes, CLI/config updates, or
   bug fixes).
+- For every release, regenerate `assets/bexe-preview.gif` with
+  `python3 demo/record.py` (see `demo/README.md`), review it for readability
+  and private information, and include it in the release commit alongside the
+  version bump, `Cargo.lock`, `README.md`, and `CHANGELOG.md`.
 
 ## Hardware data policy
 

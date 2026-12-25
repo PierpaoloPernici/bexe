@@ -25,6 +25,8 @@ Type "4"
 Sleep 4s
 Type "5"
 Sleep 3s
+Down
+Sleep 2s
 Type "1"
 Sleep 4s
 Hide
