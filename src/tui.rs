@@ -515,7 +515,7 @@ fn render(frame: &mut Frame, picker: &Picker) {
                     lines.extend([
                         Line::styled("MODEL", muted),
                         Line::styled(model_name(m), bold),
-                        Line::styled(m.model.as_str(), muted),
+                        Line::styled(model_target(m), muted),
                         Line::default(),
                         Line::styled("CONTEXT           KV CACHE        GPU", muted),
                         Line::from(vec![
@@ -535,7 +535,7 @@ fn render(frame: &mut Frame, picker: &Picker) {
                     Span::styled("   GPU ", muted),
                     Span::raw(available(&m.devices)),
                 ]));
-                lines.push(Line::styled(m.model.as_str(), muted));
+                lines.push(Line::styled(model_target(m), muted));
             }
             if !compact {
                 lines.push(Line::default());
@@ -717,9 +717,20 @@ fn validation_lines(
 
 fn model_name(model: &crate::config::ModelPreview) -> String {
     model.alias.clone().unwrap_or_else(|| {
+        if let Some(base) = &model.base {
+            return format!("{base} (adapter)");
+        }
         let name = model.model.rsplit(['/', '\\']).next().unwrap_or_default();
         name.strip_suffix(".basalt").unwrap_or(name).to_owned()
     })
+}
+
+fn model_target(model: &crate::config::ModelPreview) -> String {
+    if let Some(base) = &model.base {
+        format!("adapter on {base}")
+    } else {
+        model.model.clone()
+    }
 }
 
 fn file_name(path: &std::path::Path) -> String {
@@ -746,6 +757,7 @@ mod tests {
             port: Some("8080".to_owned()),
             models: vec![ModelPreview {
                 model: "model.basalt".to_owned(),
+                base: None,
                 alias: Some("Test model".to_owned()),
                 context: Some("8192".to_owned()),
                 quantization: Some("fp16".to_owned()),
@@ -900,6 +912,23 @@ mod tests {
             model.model = path.into();
             assert_eq!(model_name(model), "Test.v2");
         }
+    }
+
+    #[test]
+    fn adapter_label_and_target_use_base() {
+        let DiscoveredConfig::Valid(mut entry) = valid_entry() else {
+            unreachable!()
+        };
+        let model = &mut entry.models[0];
+        model.model = "other".into();
+        model.base = Some("Qwen4".into());
+        model.alias = Some("Qwen4-pi".into());
+        assert_eq!(model_name(model), "Qwen4-pi");
+        assert_eq!(model_target(model), "adapter on Qwen4");
+
+        model.alias = None;
+        assert_eq!(model_name(model), "Qwen4 (adapter)");
+        assert_eq!(model_target(model), "adapter on Qwen4");
     }
 
     #[test]

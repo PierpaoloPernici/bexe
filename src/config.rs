@@ -183,7 +183,11 @@ fn normalize_path(path: &Path) -> PathBuf {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelPreview {
+    /// The `.basalt` path for a model entry; for an adapter entry, the alias
+    /// of the base entry it adapts.
     pub model: String,
+    /// The base entry's alias when this entry is an adapter of it.
+    pub base: Option<String>,
     pub alias: Option<String>,
     pub context: Option<String>,
     pub quantization: Option<String>,
@@ -361,15 +365,27 @@ fn preview_from_value(value: &Value, path: &Path) -> Result<ConfigPreview, Confi
         })?;
         reject_api_keys(object, path)?;
         let entry = normalized_map(object);
-        let model_name = entry
+        let model = entry
             .get("model")
             .and_then(|value| value.as_str())
-            .filter(|name| !name.trim().is_empty())
-            .ok_or_else(|| {
-                ConfigError::invalid(path, format!("models[{index}] needs a model path"))
-            })?;
+            .filter(|name| !name.trim().is_empty());
+        let base = entry
+            .get("base")
+            .and_then(|value| value.as_str())
+            .filter(|name| !name.trim().is_empty());
+        let (model_name, base_name) = match (model, base) {
+            (Some(name), _) => (name, None),
+            (None, Some(name)) => (name, Some(name.to_owned())),
+            (None, None) => {
+                return Err(ConfigError::invalid(
+                    path,
+                    format!("models[{index}] needs a model path or base"),
+                ));
+            }
+        };
         previews.push(ModelPreview {
             model: model_name.to_owned(),
+            base: base_name,
             alias: entry.get("alias").and_then(|value| value_text(value)),
             context: setting_text(&entry, &engine, "max-context"),
             quantization: setting_text(&entry, &engine, "kv"),
@@ -557,6 +573,30 @@ terminal = "never"
         assert_eq!(model.quantization.as_deref(), Some("int8"));
         assert_eq!(model.devices.as_deref(), Some("0,1"));
         assert!(entries.iter().any(|entry| entry.error().is_some()));
+    }
+
+    #[test]
+    fn previews_adapter_entries_with_a_base() {
+        let temporary = tempdir().unwrap();
+        let file = temporary.path().join("basalt_config.adapters.json");
+        write(
+            &file,
+            r#"{
+              "version": 2,
+              "models": [
+                { "alias": "Qwen4", "model": "models/qwen4.basalt" },
+                { "alias": "Qwen4-pi", "base": "Qwen4", "adapter": "loras/pi/adapter_model.safetensors" }
+              ]
+            }"#,
+        );
+        let preview = read_basalt_config(&file).unwrap();
+        assert_eq!(preview.models.len(), 2);
+        assert_eq!(preview.models[0].alias.as_deref(), Some("Qwen4"));
+        assert_eq!(preview.models[0].base, None);
+        let adapted = &preview.models[1];
+        assert_eq!(adapted.alias.as_deref(), Some("Qwen4-pi"));
+        assert_eq!(adapted.base.as_deref(), Some("Qwen4"));
+        assert_eq!(adapted.model, "Qwen4");
     }
 
     #[test]

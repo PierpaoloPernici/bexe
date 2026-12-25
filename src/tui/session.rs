@@ -1486,6 +1486,7 @@ mod tests {
             port: None,
             models: vec![crate::config::ModelPreview {
                 model: "first.basalt".into(),
+                base: None,
                 alias: Some("First configured".into()),
                 context: None,
                 quantization: None,

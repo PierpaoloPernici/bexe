@@ -366,6 +366,7 @@ mod tests {
             port: Some("8080".to_owned()),
             models: vec![ModelPreview {
                 model: model.to_owned(),
+                base: None,
                 alias: None,
                 context: Some("8192".to_owned()),
                 quantization: Some("fp16".to_owned()),

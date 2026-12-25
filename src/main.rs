@@ -411,10 +411,15 @@ fn print_entries(entries: &[DiscoveredConfig]) {
                 preview.models.len()
             );
             for model in &preview.models {
+                let target = if let Some(base) = &model.base {
+                    format!("{base} (adapter)")
+                } else {
+                    model.model.clone()
+                };
                 println!(
                     "  - {} | model={} | context={} | kv={} | gpu={}",
                     model.alias.as_deref().unwrap_or(model.model.as_str()),
-                    model.model,
+                    target,
                     available(&model.context),
                     available(&model.quantization),
                     available(&model.devices)
