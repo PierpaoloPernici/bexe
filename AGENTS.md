@@ -21,6 +21,9 @@ describe planned behavior. Keep the roadmap current as features ship.
   and terminal behavior. Avoid shell dependencies and hard-coded machine paths.
   Terminal integration is optional. Keep the telemetry client independent of local process
   ownership so future remote monitoring is possible.
+- Update `CHANGELOG.md` under `## Unreleased` in the same change/commit for
+  every user-facing change (features, behavior changes, CLI/config updates, or
+  bug fixes).
 
 ## Hardware data policy
 

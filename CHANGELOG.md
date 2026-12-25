@@ -1,5 +1,21 @@
 # Changelog
 
+## v0.2.1
+
+First-class adapters.
+Sharper Basalt compatibility.
+
+### Added
+
+- Support for Basalt adapter entries (`base` + `adapter`) and model-level adapters in configuration discovery, picker preview, search (including string, `{ "file": ... }` object, and mixed list forms), and `bexe list`.
+- Grouping and styling of adapter entries under their base models in the `Models` tab and session header, with lifecycle controls disabled on adapter rows and inherited base settings (context, KV format, GPU) shown in previews and Home KV lookup.
+- Inherited-socket (`listen-fd` / `--listen-fd`) detection: displays `listen-fd <fd>` and suspends HTTP telemetry, API key usage for HTTP, and model control requests while preserving logs, supervision, and terminal lifecycle reports.
+
+### Fixed
+
+- Aligned local adapter configuration validation with Basalt (`serve/adapters.py` and `serve/config.py`): two-pass base resolution (including forward references), unique non-empty aliases, rejection of `model` alongside `base` and disallowed engine/server keys on adapter entries, and validation of adapter item specs.
+- Trimmed whitespace around `server.port` and forwarded `--port` values so quoted ports such as `" 9000 "` resolve to the configured port instead of falling back to `8080`.
+
 ## v0.2.0
 
 See Basalt come alive.

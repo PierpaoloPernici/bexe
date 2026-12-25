@@ -36,7 +36,7 @@ curl -fsSL https://github.com/PierpaoloPernici/bexe/releases/latest/download/ins
 irm https://github.com/PierpaoloPernici/bexe/releases/latest/download/install.ps1 | iex
 ```
 
-Pin a release with `BEXE_VERSION=v0.2.0` or set a custom destination with `BEXE_INSTALL_DIR=...`. Alternatively, build from source from the repository root with Rust 1.88 or newer:
+Pin a release with `BEXE_VERSION=v0.2.1` or set a custom destination with `BEXE_INSTALL_DIR=...`. Alternatively, build from source from the repository root with Rust 1.88 or newer:
 
 ```sh
 cargo install --locked --path .
