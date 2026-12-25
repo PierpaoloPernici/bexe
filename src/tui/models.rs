@@ -418,6 +418,11 @@ pub(super) fn draw(
             format!("Error: {error}"),
             status_style(ModelState::Failed, color),
         )
+    } else if let Some(parent) = model.parent_model() {
+        (
+            format!("Adapter on {parent} — manage via base model"),
+            muted,
+        )
     } else if model_state == ModelState::ParkedInRam
         && let Some(mib) = model.parked_mib
     {
@@ -844,5 +849,63 @@ mod tests {
                 })
                 .unwrap();
         }
+    }
+
+    #[test]
+    fn adapter_shows_reason_and_omits_lifecycle_hints() {
+        let mut adapter = model("Qwen4-pi", "loaded");
+        adapter.parent = Some("Qwen4".into());
+        let models = vec![model("Qwen4", "loaded"), adapter];
+
+        let mut state = State::default();
+        state.sync(&models);
+        let base_hints = footer(&models, None, &state, None, false);
+        assert!(base_hints.iter().any(|(key, _)| *key == "U"));
+        assert!(base_hints.iter().any(|(key, _)| *key == "S"));
+
+        state.move_selection(&models, 1);
+        assert_eq!(state.selected(&models).unwrap().id, "Qwen4-pi");
+        let adapter_hints = footer(&models, None, &state, None, false);
+        assert!(
+            !adapter_hints
+                .iter()
+                .any(|(key, _)| matches!(*key, "Enter" | "U" | "S")),
+            "{adapter_hints:?}"
+        );
+
+        let backend = TestBackend::new(120, 20);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| {
+                let area = frame.area();
+                draw(
+                    frame,
+                    area,
+                    Some(&models),
+                    None,
+                    &mut state,
+                    None,
+                    None,
+                    false,
+                    None,
+                    None,
+                    Style::default(),
+                    Style::default(),
+                    Style::default(),
+                    true,
+                );
+            })
+            .unwrap();
+        let text = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        assert!(
+            text.contains("Adapter on Qwen4 — manage via base model"),
+            "{text}"
+        );
     }
 }

@@ -23,6 +23,7 @@ pub struct Meta {
 #[serde(default)]
 pub struct Model {
     pub id: String,
+    pub parent: Option<String>,
     pub status: ModelStatus,
     pub asleep: bool,
     pub parked_mib: Option<u64>,
@@ -135,6 +136,10 @@ impl Model {
         self.status.value == "loaded"
     }
 
+    pub fn parent_model(&self) -> Option<&str> {
+        self.parent.as_deref().filter(|parent| !parent.is_empty())
+    }
+
     pub fn context(&self) -> Option<u64> {
         self.context_length.or(self.meta.n_ctx)
     }
@@ -238,7 +243,7 @@ impl Model {
     }
 
     pub fn actions(&self, activity: Option<&ModelActivity>, controls_blocked: bool) -> Vec<Action> {
-        if controls_blocked || self.busy(activity) {
+        if controls_blocked || self.busy(activity) || self.parent_model().is_some() {
             return Vec::new();
         }
         match self.state(activity) {

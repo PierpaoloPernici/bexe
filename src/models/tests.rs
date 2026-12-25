@@ -420,3 +420,30 @@ fn api_addresses_and_key_file_are_portable() {
     std::fs::write(key.path(), "\u{feff}  secret  \nignored").unwrap();
     assert_eq!(read_api_key(key.path()), "secret");
 }
+
+#[test]
+fn adapter_parent_disables_all_lifecycle_actions() {
+    let parsed: Model = serde_json::from_str(
+        r#"{
+            "id": "Qwen4-pi",
+            "parent": "Qwen4",
+            "status": { "value": "loaded" }
+        }"#,
+    )
+    .unwrap();
+    assert_eq!(parsed.parent_model(), Some("Qwen4"));
+
+    let loaded = model("Qwen4-pi", "loaded");
+    let mut asleep = model("Qwen4-pi", "loaded");
+    asleep.asleep = true;
+    let mut parked = model("Qwen4-pi", "unloaded");
+    parked.parked_mib = Some(128);
+    let unloaded = model("Qwen4-pi", "unloaded");
+    let failed = model("Qwen4-pi", "failed");
+
+    for mut adapter in [loaded, asleep, parked, unloaded, failed] {
+        adapter.parent = Some("Qwen4".into());
+        assert!(adapter.actions(None, false).is_empty(), "{adapter:?}");
+        assert_eq!(adapter.primary_action(None, false), None, "{adapter:?}");
+    }
+}
