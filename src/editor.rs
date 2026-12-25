@@ -232,14 +232,14 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn edit_runs_editor_with_path_as_argument() {
-        use std::os::unix::fs::PermissionsExt;
         let temporary = tempfile::tempdir().unwrap();
         let target = temporary.path().join("config with spaces.json");
         std::fs::write(&target, "{}").unwrap();
         let script = temporary.path().join("editor.sh");
-        std::fs::write(&script, "#!/bin/sh\nprintf 'edited' > \"$1\"\n").unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let editor: EditorCommand = (script.into_os_string(), vec![]);
+        std::fs::write(&script, "printf 'edited' > \"$1\"\n").unwrap();
+        // Run via `sh` so parallel test forks cannot trigger ETXTBSY on a
+        // freshly written executable inode.
+        let editor: EditorCommand = (OsString::from("sh"), vec![script.into_os_string()]);
         assert!(edit(&target, &editor).unwrap().success());
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "edited");
     }
