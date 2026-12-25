@@ -503,9 +503,13 @@ fn render(frame: &mut Frame, picker: &Picker) {
     let mut lines = Vec::new();
     match picker.selected_entry() {
         Some(DiscoveredConfig::Valid(c)) => {
+            let server_label = match &c.listen_fd {
+                Some(fd) => format!("listen-fd {fd}"),
+                None => format!("{}:{}", available(&c.host), available(&c.port)),
+            };
             lines.push(Line::from(vec![
                 Span::styled("SERVER      ", muted),
-                Span::raw(format!("{}:{}", available(&c.host), available(&c.port))),
+                Span::raw(server_label),
             ]));
             for m in &c.models {
                 if !compact {
@@ -516,6 +520,14 @@ fn render(frame: &mut Frame, picker: &Picker) {
                         Line::styled("MODEL", muted),
                         Line::styled(model_name(m), bold),
                         Line::styled(model_target(m), muted),
+                    ]);
+                    if !m.adapters.is_empty() {
+                        lines.push(Line::styled(
+                            format!("Adapter {}", m.adapters.join(", ")),
+                            muted,
+                        ));
+                    }
+                    lines.extend([
                         Line::default(),
                         Line::styled("CONTEXT           KV CACHE        GPU", muted),
                         Line::from(vec![
@@ -536,6 +548,12 @@ fn render(frame: &mut Frame, picker: &Picker) {
                     Span::raw(available(&m.devices)),
                 ]));
                 lines.push(Line::styled(model_target(m), muted));
+                if !m.adapters.is_empty() {
+                    lines.push(Line::styled(
+                        format!("Adapter {}", m.adapters.join(", ")),
+                        muted,
+                    ));
+                }
             }
             if !compact {
                 lines.push(Line::default());
@@ -755,10 +773,11 @@ mod tests {
             path: PathBuf::from("basalt_config.test.json"),
             host: Some("127.0.0.1".to_owned()),
             port: Some("8080".to_owned()),
+            listen_fd: None,
             models: vec![ModelPreview {
                 model: "model.basalt".to_owned(),
                 base: None,
-                adapter: None,
+                adapters: Vec::new(),
                 alias: Some("Test model".to_owned()),
                 context: Some("8192".to_owned()),
                 quantization: Some("fp16".to_owned()),

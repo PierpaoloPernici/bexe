@@ -139,6 +139,10 @@ pub fn exit_report(code: i32) -> (String, ReportStatus, String) {
     }
 }
 
+pub fn serving_inherited_message(fd: &str) -> String {
+    format!("serving on inherited socket (fd {fd})")
+}
+
 pub fn serving_message(host: Option<&str>, port: u16) -> String {
     match host.map(str::trim) {
         None | Some("" | "0.0.0.0" | "127.0.0.1" | "localhost") => {
@@ -215,6 +219,15 @@ impl TerminalReporter {
         self.write_status(writer, ReportStatus::Working, &msg);
     }
 
+    pub fn write_start_serving_inherited(&mut self, writer: &mut impl Write, fd: &str) {
+        self.ready_reported = false;
+        self.busy = Some(true);
+        self.last_title = None;
+        self.write_title(writer, "starting");
+        let msg = serving_inherited_message(fd);
+        self.write_status(writer, ReportStatus::Working, &msg);
+    }
+
     pub fn write_mark_ready(&mut self, writer: &mut impl Write) {
         if self.ready_reported {
             return;
@@ -252,6 +265,11 @@ impl TerminalReporter {
     pub fn start_serving(&mut self, host: Option<&str>, port: u16) {
         let mut stdout = io::stdout();
         self.write_start_serving(&mut stdout, host, port);
+    }
+
+    pub fn start_serving_inherited(&mut self, fd: &str) {
+        let mut stdout = io::stdout();
+        self.write_start_serving_inherited(&mut stdout, fd);
     }
 
     pub fn mark_ready(&mut self) {
@@ -466,6 +484,21 @@ mod tests {
         assert_eq!(
             serving_message(Some("[::1]"), 8080),
             "serving on http://[::1]:8080"
+        );
+    }
+
+    #[test]
+    fn write_start_serving_inherited_emits_starting_and_working_status() {
+        let mut reporter = TerminalReporter::new(TerminalMode::Auto, env(Some("rex")));
+        let mut out = Vec::new();
+        reporter.write_start_serving_inherited(&mut out, "3");
+        let text = String::from_utf8(out).unwrap();
+        let expected_msg = encode_base64(b"serving on inherited socket (fd 3)");
+        assert_eq!(
+            text,
+            format!(
+                "\x1b]2;basalt \u{00b7} starting\x07\x1b]7501;state=working:app=log:msg={expected_msg}\x1b\\"
+            )
         );
     }
 

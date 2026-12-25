@@ -253,6 +253,7 @@ pub(super) fn draw(
     pending: Option<&PendingCommand>,
     notice: Option<&Notice>,
     unauthorized: bool,
+    endpoint_unavailable: bool,
     health: Option<&Health>,
     log_progress: Option<&str>,
     accent: Style,
@@ -261,6 +262,10 @@ pub(super) fn draw(
     color: bool,
 ) -> bool {
     if area.width == 0 || area.height == 0 {
+        return false;
+    }
+    if endpoint_unavailable {
+        frame.render_widget(Line::styled("Models unavailable (listen-fd)", muted), area);
         return false;
     }
     let Some(models) = models else {
@@ -673,6 +678,7 @@ mod tests {
                     None,
                     None,
                     false,
+                    false,
                     None,
                     None,
                     Style::default(),
@@ -730,6 +736,7 @@ mod tests {
                     None,
                     None,
                     false,
+                    false,
                     None,
                     None,
                     Style::default(),
@@ -779,6 +786,7 @@ mod tests {
                         state,
                         None,
                         None,
+                        false,
                         false,
                         health,
                         None,
@@ -870,6 +878,7 @@ mod tests {
                     None,
                     None,
                     false,
+                    false,
                     None,
                     None,
                     Style::default(),
@@ -921,6 +930,7 @@ mod tests {
                     None,
                     None,
                     true,
+                    false,
                     None,
                     None,
                     Style::default(),
@@ -958,6 +968,7 @@ mod tests {
                         &mut state,
                         None,
                         None,
+                        false,
                         false,
                         None,
                         None,
@@ -1006,6 +1017,7 @@ mod tests {
                     &mut state,
                     None,
                     None,
+                    false,
                     false,
                     None,
                     None,
@@ -1104,6 +1116,7 @@ mod tests {
                             state,
                             pending,
                             None,
+                            false,
                             false,
                             None,
                             None,

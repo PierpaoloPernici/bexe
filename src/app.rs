@@ -350,8 +350,11 @@ impl Picker {
                     text.push_str(&base.to_lowercase());
                     text.push_str("adapter");
                 }
-                if let Some(adapter) = &model.adapter {
-                    text.push_str(&adapter.to_lowercase());
+                if !model.adapters.is_empty() {
+                    text.push_str("adapter");
+                    for adapter in &model.adapters {
+                        text.push_str(&adapter.to_lowercase());
+                    }
                 }
                 text.push_str(&model.alias.clone().unwrap_or_default().to_lowercase());
             }
@@ -371,10 +374,11 @@ mod tests {
             path: PathBuf::from(path),
             host: Some("127.0.0.1".to_owned()),
             port: Some("8080".to_owned()),
+            listen_fd: None,
             models: vec![ModelPreview {
                 model: model.to_owned(),
                 base: None,
-                adapter: None,
+                adapters: Vec::new(),
                 alias: None,
                 context: Some("8192".to_owned()),
                 quantization: Some("fp16".to_owned()),
@@ -630,19 +634,42 @@ mod tests {
             path: PathBuf::from("basalt_config.custom.json"),
             host: Some("127.0.0.1".to_owned()),
             port: Some("8080".to_owned()),
+            listen_fd: None,
             models: vec![ModelPreview {
                 model: "Qwen4".to_owned(),
                 base: Some("Qwen4".to_owned()),
-                adapter: Some("loras/pi/adapter_model.safetensors".to_owned()),
+                adapters: vec![
+                    "loras/pi/adapter_model.safetensors".to_owned(),
+                    "loras/hermes/second.gguf".to_owned(),
+                ],
                 alias: Some("Qwen4-pi".to_owned()),
                 context: Some("8192".to_owned()),
                 quantization: Some("fp16".to_owned()),
                 devices: Some("0".to_owned()),
             }],
         });
+        let model_with_adapter = DiscoveredConfig::Valid(ConfigPreview {
+            path: PathBuf::from("basalt_config.attached.json"),
+            host: Some("127.0.0.1".to_owned()),
+            port: Some("8080".to_owned()),
+            listen_fd: None,
+            models: vec![ModelPreview {
+                model: "attached.basalt".to_owned(),
+                base: None,
+                adapters: vec!["loras/attached.gguf".to_owned()],
+                alias: None,
+                context: Some("8192".to_owned()),
+                quantization: Some("fp16".to_owned()),
+                devices: Some("0".to_owned()),
+            }],
+        });
         let other = valid("basalt_config.plain.json", "plain.basalt");
-        for term in ["adapter", "qwen4", "lora"] {
-            let mut picker = Picker::new(vec![other.clone(), adapter_entry.clone()]);
+        for term in ["qwen4", "adapter_model", "second.gguf"] {
+            let mut picker = Picker::new(vec![
+                other.clone(),
+                adapter_entry.clone(),
+                model_with_adapter.clone(),
+            ]);
             picker.handle_key(key(KeyCode::Char('/')));
             for ch in term.chars() {
                 picker.handle_key(key(KeyCode::Char(ch)));
@@ -653,5 +680,22 @@ mod tests {
                 "expected query {term:?} to match only adapter entry"
             );
         }
+        let mut picker = Picker::new(vec![
+            other.clone(),
+            adapter_entry.clone(),
+            model_with_adapter.clone(),
+        ]);
+        picker.handle_key(key(KeyCode::Char('/')));
+        for ch in "adapter".chars() {
+            picker.handle_key(key(KeyCode::Char(ch)));
+        }
+        assert_eq!(picker.visible_indices(), &[1, 2]);
+
+        let mut picker = Picker::new(vec![other, adapter_entry, model_with_adapter]);
+        picker.handle_key(key(KeyCode::Char('/')));
+        for ch in "attached.gguf".chars() {
+            picker.handle_key(key(KeyCode::Char(ch)));
+        }
+        assert_eq!(picker.visible_indices(), &[2]);
     }
 }

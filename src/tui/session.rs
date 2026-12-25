@@ -41,6 +41,7 @@ struct View {
     generation: usize,
     completed_at: Option<Instant>,
     effective_port: Option<String>,
+    inherited_socket: Option<String>,
     return_to_picker: bool,
     model_state: models::State,
     model_notice: Option<models::Notice>,
@@ -68,6 +69,7 @@ impl Default for View {
             generation: 0,
             completed_at: None,
             effective_port: None,
+            inherited_socket: None,
             return_to_picker: true,
             model_state: models::State::default(),
             model_notice: None,
@@ -128,14 +130,29 @@ pub(super) fn run(
     display: DisplayOptions,
 ) -> io::Result<i32> {
     let logs = Arc::new(Mutex::new(Logs::default()));
-    let (effective_host, effective_port) = launcher::effective_endpoint(preview, forwarded);
-    let mut view = View {
-        display,
-        effective_port: Some(effective_port.to_string()),
-        return_to_picker,
-        ..Default::default()
+    let listener = launcher::effective_listener(preview, forwarded);
+    let mut view = match &listener {
+        launcher::Listener::Address { host, port } => {
+            reports.start_serving(host.as_deref(), *port);
+            View {
+                display,
+                effective_port: Some(port.to_string()),
+                inherited_socket: None,
+                return_to_picker,
+                ..Default::default()
+            }
+        }
+        launcher::Listener::InheritedFd(fd) => {
+            reports.start_serving_inherited(fd);
+            View {
+                display,
+                effective_port: None,
+                inherited_socket: Some(fd.clone()),
+                return_to_picker,
+                ..Default::default()
+            }
+        }
     };
-    reports.start_serving(effective_host.as_deref(), effective_port);
     let mut exit_code = 1;
     let mut server = match Server::start(config, preview, forwarded, &logs) {
         Ok(server) => Some(server),
@@ -150,9 +167,14 @@ pub(super) fn run(
     };
     let start = Instant::now();
     let mut monitor = None;
-    let key = launcher::effective_api_key(config, forwarded);
-    let mut model_control =
-        model_api::Controller::start(effective_host.as_deref(), effective_port, key.clone());
+    let (key, mut model_control) = match &listener {
+        launcher::Listener::Address { host, port } => {
+            let key = launcher::effective_api_key(config, forwarded);
+            let controller = model_api::Controller::start(host.as_deref(), *port, key.clone());
+            (Some(key), Some(controller))
+        }
+        launcher::Listener::InheritedFd(_) => (None, None),
+    };
 
     let mut redraw = Redraw::default();
     let mut dirty = true;
@@ -172,7 +194,9 @@ pub(super) fn run(
                 });
                 view.panel = Panel::Logs;
                 view.clear_model_command();
-                model_control.stop();
+                if let Some(controller) = model_control.as_mut() {
+                    controller.stop();
+                }
                 server = None;
                 monitor = None;
                 view.snapshot = Snapshot::default();
@@ -181,7 +205,9 @@ pub(super) fn run(
                 dirty = true;
                 process.stop()?;
                 view.stopping = true;
-                model_control.stop();
+                if let Some(controller) = model_control.as_mut() {
+                    controller.stop();
+                }
             }
         }
         if shutdown.requested() && server.is_none() {
@@ -190,11 +216,11 @@ pub(super) fn run(
         if server.is_some() && monitor.is_none() && logs.lock().unwrap().ready {
             dirty = true;
             reports.mark_ready();
-            monitor = Some(Monitor::start(
-                effective_host.as_deref(),
-                effective_port,
-                key.clone(),
-            ));
+            if let launcher::Listener::Address { host, port } = &listener
+                && let Some(key) = key.as_ref()
+            {
+                monitor = Some(Monitor::start(host.as_deref(), *port, key.clone()));
+            }
         }
         if let Some(sample) = monitor.as_ref().and_then(Monitor::latest) {
             dirty = true;
@@ -210,7 +236,7 @@ pub(super) fn run(
         view.expire_model_command();
         view.expire_model_notice();
         dirty |= before != (view.pending_model.is_some(), view.model_notice.is_some());
-        if let Some(result) = model_control.poll()
+        if let Some(result) = model_control.as_mut().and_then(model_api::Controller::poll)
             && view
                 .pending_model
                 .as_ref()
@@ -289,11 +315,15 @@ pub(super) fn run(
                 process.stop()?;
                 view.stopping = true;
                 view.clear_model_command();
-                model_control.stop();
+                if let Some(controller) = model_control.as_mut() {
+                    controller.stop();
+                }
             }
             _ => {
-                if let Some(command) = view.navigate(key) {
-                    match model_control.request(&command.model_id, command.action) {
+                if let Some(command) = view.navigate(key)
+                    && let Some(controller) = model_control.as_mut()
+                {
+                    match controller.request(&command.model_id, command.action) {
                         Ok(request_id) => {
                             view.pending_model = Some(model_api::PendingCommand {
                                 request_id,
@@ -508,7 +538,7 @@ impl View {
     }
 
     fn navigate_models(&mut self, key: event::KeyEvent) -> Option<model_api::ModelCommand> {
-        if self.status.is_some() || self.stopping {
+        if self.status.is_some() || self.stopping || self.inherited_socket.is_some() {
             return None;
         }
         let press = key.kind == KeyEventKind::Press;
@@ -826,17 +856,22 @@ fn draw(frame: &mut Frame, preview: &ConfigPreview, view: &mut View, logs: &Logs
         dashboard_model(snapshot)
     };
     let sec = view.elapsed;
-    let port = view
-        .effective_port
-        .as_deref()
-        .or(preview.port.as_deref())
-        .unwrap_or("8080");
+    let endpoint = if let Some(fd) = view.inherited_socket.as_deref() {
+        format!("listen-fd {fd}")
+    } else {
+        let port = view
+            .effective_port
+            .as_deref()
+            .or(preview.port.as_deref())
+            .unwrap_or("8080");
+        format!(":{port}")
+    };
     let (state, status_color) = dashboard_status(state);
     let status_style = tint(status_color).add_modifier(Modifier::BOLD);
     let room = area
         .width
         .saturating_sub(
-            (port.len() + unicode_width::UnicodeWidthStr::width(state.as_str()) + 7) as u16,
+            (endpoint.len() + unicode_width::UnicodeWidthStr::width(state.as_str()) + 6) as u16,
         )
         .max(1);
     let model = if unicode_width::UnicodeWidthStr::width(model.as_str()) > usize::from(room) {
@@ -846,7 +881,7 @@ fn draw(frame: &mut Frame, preview: &ConfigPreview, view: &mut View, logs: &Logs
     };
     let title = Line::from(vec![
         Span::styled(format!(" {model}"), bold),
-        Span::styled(format!("  :{port}   "), muted),
+        Span::styled(format!("  {endpoint}   "), muted),
         Span::styled(state, status_style),
     ]);
     let large = area.height >= 21 && area.width >= 66;
@@ -882,7 +917,9 @@ fn draw(frame: &mut Frame, preview: &ConfigPreview, view: &mut View, logs: &Logs
         ]));
     } else if view.status.is_none() {
         header.push(Line::styled(
-            if snapshot.unauthorized {
+            if view.inherited_socket.is_some() {
+                " HTTP unavailable (listen-fd)"
+            } else if snapshot.unauthorized {
                 " Metrics authorization failed"
             } else {
                 " Metrics unavailable"
@@ -1100,6 +1137,7 @@ fn draw(frame: &mut Frame, preview: &ConfigPreview, view: &mut View, logs: &Logs
             view.pending_model.as_ref(),
             view.model_notice.as_ref(),
             snapshot.unauthorized,
+            view.inherited_socket.is_some(),
             snapshot.health.as_ref(),
             ctx.progress,
             accent,
@@ -1510,10 +1548,11 @@ mod tests {
             path: "test.json".into(),
             host: None,
             port: None,
+            listen_fd: None,
             models: vec![crate::config::ModelPreview {
                 model: "first.basalt".into(),
                 base: None,
-                adapter: None,
+                adapters: Vec::new(),
                 alias: Some("First configured".into()),
                 context: None,
                 quantization: None,
@@ -2085,6 +2124,7 @@ mod tests {
             path: "test.json".into(),
             host: None,
             port: Some("9000".into()),
+            listen_fd: None,
             models: vec![],
         };
         let mut view = View {
@@ -2254,6 +2294,7 @@ mod tests {
             path: "config.json".into(),
             port: None,
             host: None,
+            listen_fd: None,
             models: vec![],
         };
         for (offset, expected) in [(100, "record-00"), (0, "record-29")] {
@@ -2276,11 +2317,12 @@ mod tests {
             path: "config.json".into(),
             host: None,
             port: None,
+            listen_fd: None,
             models: vec![
                 crate::config::ModelPreview {
                     model: "Qwen4".into(),
                     base: None,
-                    adapter: None,
+                    adapters: Vec::new(),
                     alias: None,
                     context: None,
                     quantization: Some("q8_0".into()),
@@ -2289,7 +2331,7 @@ mod tests {
                 crate::config::ModelPreview {
                     model: "Qwen4".into(),
                     base: Some("Qwen4".into()),
-                    adapter: Some("loras/unaliased.safetensors".into()),
+                    adapters: vec!["loras/unaliased.safetensors".into()],
                     alias: None,
                     context: None,
                     quantization: Some("q4_0".into()),
@@ -2298,7 +2340,7 @@ mod tests {
                 crate::config::ModelPreview {
                     model: "Qwen4".into(),
                     base: Some("Qwen4".into()),
-                    adapter: Some("loras/pi.safetensors".into()),
+                    adapters: vec!["loras/pi.safetensors".into()],
                     alias: Some("Qwen4-pi".into()),
                     context: None,
                     quantization: Some("fp8".into()),
@@ -2353,11 +2395,12 @@ mod tests {
             path: "config.json".into(),
             host: None,
             port: None,
+            listen_fd: None,
             models: vec![
                 crate::config::ModelPreview {
                     model: "Qwen4".into(),
                     base: None,
-                    adapter: None,
+                    adapters: Vec::new(),
                     alias: None,
                     context: None,
                     quantization: Some("q8_0".into()),
@@ -2366,7 +2409,7 @@ mod tests {
                 crate::config::ModelPreview {
                     model: "Qwen4".into(),
                     base: Some("Qwen4".into()),
-                    adapter: Some("loras/pi.safetensors".into()),
+                    adapters: vec!["loras/pi.safetensors".into()],
                     alias: Some("Qwen4-pi".into()),
                     context: None,
                     quantization: None,
@@ -2375,7 +2418,7 @@ mod tests {
                 crate::config::ModelPreview {
                     model: "Qwen4".into(),
                     base: Some("Qwen4".into()),
-                    adapter: Some("loras/hermes.safetensors".into()),
+                    adapters: vec!["loras/hermes.safetensors".into()],
                     alias: Some("Qwen4-hermes".into()),
                     context: None,
                     quantization: None,
@@ -2434,5 +2477,34 @@ mod tests {
         assert_eq!(ctx.model_id, Some("Qwen4"));
         assert!(ctx.health.is_some());
         assert!(ctx.progress.is_none());
+    }
+
+    #[test]
+    fn inherited_socket_renders_listen_fd_and_blocks_model_commands() {
+        let mut preview = preview();
+        preview.port = Some("9000".into());
+        preview.listen_fd = Some("3".into());
+        let logs = Logs::default();
+        let mut view = View {
+            panel: Panel::Models,
+            inherited_socket: Some("3".to_owned()),
+            ..Default::default()
+        };
+        view.snapshot.models = Some(vec![live_model("a", "unloaded")]);
+        view.model_state
+            .sync(view.snapshot.models.as_deref().unwrap());
+
+        assert!(view.navigate(KeyCode::Enter.into()).is_none());
+        assert!(view.navigate(KeyCode::Char('u').into()).is_none());
+        assert!(view.navigate(KeyCode::Char('s').into()).is_none());
+
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(120, 30)).unwrap();
+        let rows = render_rows(&mut terminal, &preview, &mut view, &logs);
+        let text = rows.join("\n");
+        assert!(text.contains("listen-fd 3"), "{text}");
+        assert!(!text.contains(":8080"), "{text}");
+        assert!(!text.contains(":9000"), "{text}");
+        assert!(text.contains("HTTP unavailable (listen-fd)"), "{text}");
+        assert!(text.contains("Models unavailable (listen-fd)"), "{text}");
     }
 }

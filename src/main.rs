@@ -404,26 +404,42 @@ fn print_entries(entries: &[DiscoveredConfig]) {
     for entry in entries {
         if let Some(preview) = entry.preview() {
             println!("{}", entry.path().display());
-            println!(
-                "  host={} port={} models={}",
-                available(&preview.host),
-                available(&preview.port),
-                preview.models.len()
-            );
+            if let Some(fd) = &preview.listen_fd {
+                println!("  listen-fd={fd} models={}", preview.models.len());
+            } else {
+                println!(
+                    "  host={} port={} models={}",
+                    available(&preview.host),
+                    available(&preview.port),
+                    preview.models.len()
+                );
+            }
             for model in &preview.models {
                 let target = if let Some(base) = &model.base {
                     format!("{base} (adapter)")
                 } else {
                     model.model.clone()
                 };
-                println!(
-                    "  - {} | model={} | context={} | kv={} | gpu={}",
-                    model.alias.as_deref().unwrap_or(model.model.as_str()),
-                    target,
-                    available(&model.context),
-                    available(&model.quantization),
-                    available(&model.devices)
-                );
+                if model.adapters.is_empty() {
+                    println!(
+                        "  - {} | model={} | context={} | kv={} | gpu={}",
+                        model.alias.as_deref().unwrap_or(model.model.as_str()),
+                        target,
+                        available(&model.context),
+                        available(&model.quantization),
+                        available(&model.devices)
+                    );
+                } else {
+                    println!(
+                        "  - {} | model={} | adapter={} | context={} | kv={} | gpu={}",
+                        model.alias.as_deref().unwrap_or(model.model.as_str()),
+                        target,
+                        model.adapters.join(","),
+                        available(&model.context),
+                        available(&model.quantization),
+                        available(&model.devices)
+                    );
+                }
             }
         } else {
             eprintln!(

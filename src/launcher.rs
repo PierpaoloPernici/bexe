@@ -20,18 +20,30 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// Resolves the effective API host and port using forwarded CLI arguments,
+/// Effective server listener resolved from forwarded CLI arguments,
 /// configuration values and Basalt's default port (8080).
-pub fn effective_endpoint(
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Listener {
+    Address { host: Option<String>, port: u16 },
+    InheritedFd(String),
+}
+
+fn parse_listener(
     preview: &ConfigPreview,
     forwarded: &[OsString],
-) -> (Option<String>, u16) {
+) -> (Option<String>, u16, Option<String>) {
     let mut host = preview.host.clone();
     let mut port = preview
         .port
         .as_deref()
-        .and_then(|value| value.parse::<u16>().ok())
+        .and_then(|value| value.trim().parse::<u16>().ok())
         .unwrap_or(8080);
+    let mut listen_fd = preview
+        .listen_fd
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
 
     let mut index = 0;
     while index < forwarded.len() {
@@ -49,21 +61,55 @@ pub fn effective_endpoint(
             host = Some(value.to_owned());
         } else if arg == "--port" {
             if let Some(value) = forwarded.get(index + 1) {
-                if let Ok(parsed) = value.to_string_lossy().parse::<u16>() {
+                if let Ok(parsed) = value.to_string_lossy().trim().parse::<u16>() {
                     port = parsed;
                 }
                 index += 2;
                 continue;
             }
         } else if let Some(value) = arg.strip_prefix("--port=")
-            && let Ok(parsed) = value.parse::<u16>()
+            && let Ok(parsed) = value.trim().parse::<u16>()
         {
             port = parsed;
+        } else if arg == "--listen-fd" {
+            if let Some(value) = forwarded.get(index + 1) {
+                let trimmed = value.to_string_lossy().trim().to_owned();
+                if !trimmed.is_empty() {
+                    listen_fd = Some(trimmed);
+                }
+                index += 2;
+                continue;
+            }
+        } else if let Some(value) = arg.strip_prefix("--listen-fd=") {
+            let trimmed = value.trim();
+            if !trimmed.is_empty() {
+                listen_fd = Some(trimmed.to_owned());
+            }
         }
         index += 1;
     }
 
+    (host, port, listen_fd)
+}
+
+/// Resolves the effective API host and port using forwarded CLI arguments,
+/// configuration values and Basalt's default port (8080).
+pub fn effective_endpoint(
+    preview: &ConfigPreview,
+    forwarded: &[OsString],
+) -> (Option<String>, u16) {
+    let (host, port, _) = parse_listener(preview, forwarded);
     (host, port)
+}
+
+/// Resolves the effective listener, preferring an inherited socket when
+/// configured or passed via `--listen-fd` (matching Basalt's precedence).
+pub fn effective_listener(preview: &ConfigPreview, forwarded: &[OsString]) -> Listener {
+    let (host, port, listen_fd) = parse_listener(preview, forwarded);
+    match listen_fd {
+        Some(fd) => Listener::InheritedFd(fd),
+        None => Listener::Address { host, port },
+    }
 }
 
 /// Builds the Basalt command. Forwarded arguments are appended unchanged.
@@ -139,19 +185,18 @@ pub fn run_plain(
     shutdown: &platform::Shutdown,
     reports: &mut TerminalReporter,
 ) -> io::Result<i32> {
-    let (host, port) = effective_endpoint(preview, forwarded);
+    let listener = effective_listener(preview, forwarded);
     let mut cmd = command(config, preview, forwarded);
     let stdout = Arc::new(Mutex::new(io::stdout()));
     let stderr = Arc::new(Mutex::new(io::stderr()));
     let mut osc = io::stdout();
+    let monitor_key = (reports.is_enabled() && matches!(listener, Listener::Address { .. }))
+        .then(|| effective_api_key(config, forwarded));
     run_plain_command(
         &mut cmd,
-        host.as_deref(),
-        port,
+        &listener,
         shutdown,
-        reports
-            .is_enabled()
-            .then(|| effective_api_key(config, forwarded)),
+        monitor_key,
         reports,
         stdout,
         stderr,
@@ -162,8 +207,7 @@ pub fn run_plain(
 #[allow(clippy::too_many_arguments)]
 fn run_plain_command<O, E, R>(
     cmd: &mut Command,
-    host: Option<&str>,
-    port: u16,
+    listener: &Listener,
     shutdown: &platform::Shutdown,
     mut monitor_key: Option<String>,
     reports: &mut TerminalReporter,
@@ -176,7 +220,14 @@ where
     E: Write + Send + 'static,
     R: Write,
 {
-    reports.write_start_serving(osc_out, host, port);
+    match listener {
+        Listener::Address { host, port } => {
+            reports.write_start_serving(osc_out, host.as_deref(), *port);
+        }
+        Listener::InheritedFd(fd) => {
+            reports.write_start_serving_inherited(osc_out, fd);
+        }
+    }
     platform::isolate(cmd);
     let mut child = match cmd
         .env("PYTHONUNBUFFERED", "1")
@@ -202,8 +253,10 @@ where
     let status = loop {
         if ready.load(Ordering::Relaxed) {
             reports.write_mark_ready(osc_out);
-            if let Some(key) = monitor_key.take() {
-                monitor = Some(Monitor::start(host, port, key));
+            if let Listener::Address { host, port } = listener
+                && let Some(key) = monitor_key.take()
+            {
+                monitor = Some(Monitor::start(host.as_deref(), *port, key));
             }
             if let Some(busy) = monitor
                 .as_ref()
@@ -365,6 +418,7 @@ mod tests {
             path: PathBuf::from("/tmp/basalt root/config with spaces.json"),
             host: None,
             port: None,
+            listen_fd: None,
             models: Vec::new(),
         }
     }
@@ -508,6 +562,7 @@ mod tests {
             path: PathBuf::from("basalt_config.json"),
             host: Some("127.0.0.1".to_owned()),
             port: Some("8100".to_owned()),
+            listen_fd: None,
             models: Vec::new(),
         };
         assert_eq!(
@@ -518,6 +573,7 @@ mod tests {
             path: PathBuf::from("basalt_config.json"),
             host: None,
             port: None,
+            listen_fd: None,
             models: Vec::new(),
         };
         assert_eq!(effective_endpoint(&default_preview, &[]), (None, 8080));
@@ -540,10 +596,92 @@ mod tests {
         );
     }
 
+    #[test]
+    fn effective_endpoint_and_listener_trim_ports_and_handle_listen_fd() {
+        let spaced_port = ConfigPreview {
+            path: PathBuf::from("basalt_config.json"),
+            host: None,
+            port: Some(" 9000 ".to_owned()),
+            listen_fd: None,
+            models: Vec::new(),
+        };
+        assert_eq!(effective_endpoint(&spaced_port, &[]), (None, 9000));
+        assert_eq!(
+            effective_listener(&spaced_port, &[]),
+            Listener::Address {
+                host: None,
+                port: 9000
+            }
+        );
+
+        let override_spaced = vec![
+            OsString::from("--port"),
+            OsString::from(" 9100 "),
+            OsString::from("--"),
+            OsString::from("--port"),
+            OsString::from("9999"),
+        ];
+        assert_eq!(
+            effective_endpoint(&spaced_port, &override_spaced),
+            (None, 9100)
+        );
+
+        let override_eq = vec![
+            OsString::from("--port= 9200 "),
+            OsString::from("--"),
+            OsString::from("--port=9999"),
+        ];
+        assert_eq!(effective_endpoint(&spaced_port, &override_eq), (None, 9200));
+
+        let fd_preview = ConfigPreview {
+            path: PathBuf::from("basalt_config.json"),
+            host: Some("127.0.0.1".to_owned()),
+            port: Some("9000".to_owned()),
+            listen_fd: Some(" 3 ".to_owned()),
+            models: Vec::new(),
+        };
+        let host_port_args = vec![
+            OsString::from("--host"),
+            OsString::from("0.0.0.0"),
+            OsString::from("--port"),
+            OsString::from("9100"),
+        ];
+        assert_eq!(
+            effective_listener(&fd_preview, &host_port_args),
+            Listener::InheritedFd("3".to_owned())
+        );
+
+        let base = preview();
+        assert_eq!(
+            effective_listener(&base, &[OsString::from("--listen-fd"), OsString::from("4")]),
+            Listener::InheritedFd("4".to_owned())
+        );
+        assert_eq!(
+            effective_listener(&base, &[OsString::from("--listen-fd= 5 ")]),
+            Listener::InheritedFd("5".to_owned())
+        );
+        assert_eq!(
+            effective_listener(
+                &base,
+                &[
+                    OsString::from("--port"),
+                    OsString::from("9100"),
+                    OsString::from("--"),
+                    OsString::from("--listen-fd"),
+                    OsString::from("6"),
+                ]
+            ),
+            Listener::Address {
+                host: None,
+                port: 9100
+            }
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn run_plain_drains_streams_propagates_codes_and_emits_osc_only_in_supported_terminals() {
-        use crate::integration::terminal::TerminalEnv;
+        use crate::integration::terminal::{ReportStatus, TerminalEnv, format_status};
 
         let shutdown = platform::Shutdown::new().unwrap();
         let make_env = |term: Option<&str>| TerminalEnv {
@@ -563,8 +701,10 @@ mod tests {
         let mut reports = TerminalReporter::new(TerminalMode::Auto, make_env(Some("rex")));
         let code = run_plain_command(
             &mut cmd,
-            Some("0.0.0.0"),
-            9000,
+            &Listener::Address {
+                host: Some("0.0.0.0".to_owned()),
+                port: 9000,
+            },
             &shutdown,
             None,
             &mut reports,
@@ -583,6 +723,36 @@ mod tests {
         assert!(osc_text.contains("\x1b]2;basalt \u{00b7} stopped\x07"));
         assert!(osc_text.contains("\x1b]7501;state=done:app=log:msg="));
 
+        // Inherited socket: reports fd, marks ready, drains streams, propagates code, no monitor.
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "echo '[server] ready fd=3'; echo fderr >&2; exit 0"]);
+        let stdout = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let stderr = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let mut osc = Vec::new();
+        let mut reports = TerminalReporter::new(TerminalMode::Auto, make_env(Some("rex")));
+        let code = run_plain_command(
+            &mut cmd,
+            &Listener::InheritedFd("3".to_owned()),
+            &shutdown,
+            Some("unused-secret".to_owned()),
+            &mut reports,
+            stdout.clone(),
+            stderr.clone(),
+            &mut osc,
+        )
+        .unwrap();
+        assert_eq!(code, 0);
+        assert!(String::from_utf8_lossy(&stdout.lock().unwrap()).contains("[server] ready fd=3"));
+        assert!(String::from_utf8_lossy(&stderr.lock().unwrap()).contains("fderr"));
+        let osc_text = String::from_utf8(osc).unwrap();
+        assert!(osc_text.contains("\x1b]2;basalt \u{00b7} starting\x07"));
+        assert!(osc_text.contains(&format_status(
+            ReportStatus::Working,
+            "serving on inherited socket (fd 3)"
+        )));
+        assert!(osc_text.contains("\x1b]2;basalt \u{00b7} ready\x07"));
+        assert!(osc_text.contains("\x1b]7501;state=done:app=log:msg="));
+
         // Outside a supported terminal: no OSC sequences, exit code 7 propagated.
         let mut cmd = Command::new("sh");
         cmd.args(["-c", "echo out; exit 7"]);
@@ -592,8 +762,10 @@ mod tests {
         let mut reports = TerminalReporter::new(TerminalMode::Auto, make_env(None));
         let code = run_plain_command(
             &mut cmd,
-            None,
-            8080,
+            &Listener::Address {
+                host: None,
+                port: 8080,
+            },
             &shutdown,
             None,
             &mut reports,
@@ -612,8 +784,10 @@ mod tests {
         let mut reports = TerminalReporter::new(TerminalMode::Auto, make_env(Some("Orca")));
         let code = run_plain_command(
             &mut cmd,
-            None,
-            8080,
+            &Listener::Address {
+                host: None,
+                port: 8080,
+            },
             &shutdown,
             None,
             &mut reports,
@@ -636,8 +810,10 @@ mod tests {
         let mut reports = TerminalReporter::new(TerminalMode::Auto, make_env(Some("rex")));
         let code = run_plain_command(
             &mut cmd,
-            None,
-            8080,
+            &Listener::Address {
+                host: None,
+                port: 8080,
+            },
             &shutdown,
             None,
             &mut reports,

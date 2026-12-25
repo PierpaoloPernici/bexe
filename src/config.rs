@@ -188,8 +188,8 @@ pub struct ModelPreview {
     pub model: String,
     /// The base entry's alias when this entry is an adapter of it.
     pub base: Option<String>,
-    /// Optional adapter file path for an adapter entry.
-    pub adapter: Option<String>,
+    /// Adapter file paths declared on this model or adapter entry.
+    pub adapters: Vec<String>,
     pub alias: Option<String>,
     pub context: Option<String>,
     pub quantization: Option<String>,
@@ -201,6 +201,7 @@ pub struct ConfigPreview {
     pub path: PathBuf,
     pub host: Option<String>,
     pub port: Option<String>,
+    pub listen_fd: Option<String>,
     pub models: Vec<ModelPreview>,
 }
 
@@ -333,6 +334,163 @@ fn strip_line_comments(text: &str) -> String {
     output.into_iter().collect()
 }
 
+const ADAPTER_OPTIONS: &[&str] = &[
+    "temperature",
+    "top-p",
+    "top-k",
+    "min-p",
+    "presence-penalty",
+    "frequency-penalty",
+    "repetition-penalty",
+    "penalty-last-n",
+    "seed",
+    "reasoning-effort",
+    "reasoning-budget-tokens",
+    "reasoning-wrap-up",
+    "thinking-loop-tokens",
+    "thinking-max-codeblocks",
+    "answer-room",
+    "fit-max-tokens",
+];
+
+fn parse_adapter_paths(
+    value: &Value,
+    where_key: &str,
+    path: &Path,
+) -> Result<Vec<String>, ConfigError> {
+    let items: &[Value] = match value {
+        Value::Array(items) => {
+            if items.is_empty() {
+                return Err(ConfigError::invalid(
+                    path,
+                    format!("{where_key}: an empty list names no file"),
+                ));
+            }
+            items.as_slice()
+        }
+        other => std::slice::from_ref(other),
+    };
+    let mut files = Vec::with_capacity(items.len());
+    let mut decode_only_seen: Option<bool> = None;
+    for item in items {
+        let mut item_decode_only = false;
+        let file = match item {
+            Value::String(file) => validate_adapter_file(file, where_key, path)?,
+            Value::Object(spec) => {
+                for key in spec.keys() {
+                    if !matches!(
+                        key.as_str(),
+                        "file" | "scale" | "layers" | "mode" | "decode-only"
+                    ) {
+                        return Err(ConfigError::invalid(
+                            path,
+                            format!(
+                                "{where_key}: {key:?} is not a setting of an adapter (file, scale, layers, mode, decode-only)"
+                            ),
+                        ));
+                    }
+                }
+                let raw_file = spec.get("file").and_then(Value::as_str).ok_or_else(|| {
+                    ConfigError::invalid(
+                        path,
+                        format!("{where_key}: \"file\" names the adapter's file or folder"),
+                    )
+                })?;
+                let file = validate_adapter_file(raw_file, where_key, path)?;
+                if let Some(scale) = spec.get("scale")
+                    && !scale
+                        .as_f64()
+                        .is_some_and(|number| number.is_finite() && number != 0.0)
+                {
+                    return Err(ConfigError::invalid(
+                        path,
+                        format!("{where_key}: scale is a finite number other than 0"),
+                    ));
+                }
+                if let Some(layers) = spec.get("layers") {
+                    let valid_layers = match layers.as_array() {
+                        Some(pair) if pair.len() == 2 => {
+                            match (pair[0].as_u64(), pair[1].as_u64()) {
+                                (Some(first), Some(last)) => first <= last,
+                                _ => false,
+                            }
+                        }
+                        _ => false,
+                    };
+                    if !valid_layers {
+                        return Err(ConfigError::invalid(
+                            path,
+                            format!("{where_key}: layers is [first, last]"),
+                        ));
+                    }
+                }
+                if let Some(mode) = spec.get("mode")
+                    && !matches!(mode.as_str(), Some("add" | "project"))
+                {
+                    return Err(ConfigError::invalid(
+                        path,
+                        format!("{where_key}: mode is add or project"),
+                    ));
+                }
+                if let Some(decode_only) = spec.get("decode-only") {
+                    item_decode_only = decode_only.as_bool().ok_or_else(|| {
+                        ConfigError::invalid(
+                            path,
+                            format!("{where_key}: decode-only is true or false"),
+                        )
+                    })?;
+                }
+                file
+            }
+            _ => {
+                return Err(ConfigError::invalid(
+                    path,
+                    format!("{where_key}: a file, {{\"file\": FILE, ...}} or a list of these"),
+                ));
+            }
+        };
+        if let Some(seen) = decode_only_seen {
+            if seen != item_decode_only {
+                return Err(ConfigError::invalid(
+                    path,
+                    format!(
+                        "{where_key}: decode-only must match across every file of the same adapter"
+                    ),
+                ));
+            }
+        } else {
+            decode_only_seen = Some(item_decode_only);
+        }
+        files.push(file.to_owned());
+    }
+    Ok(files)
+}
+
+fn validate_adapter_file<'a>(
+    file: &'a str,
+    where_key: &str,
+    path: &Path,
+) -> Result<&'a str, ConfigError> {
+    if file.trim().is_empty() || file.chars().any(|c| matches!(c, '\0' | '\r' | '\n')) {
+        return Err(ConfigError::invalid(
+            path,
+            format!("{where_key}: \"file\" names the adapter's file or folder"),
+        ));
+    }
+    if [",name=", ",scale=", ",layers=", ",mode=", ",decode-only="]
+        .iter()
+        .any(|directive| file.contains(directive))
+    {
+        return Err(ConfigError::invalid(
+            path,
+            format!(
+                "{where_key}: {file}: a path with ,name= ,scale= ,layers= ,mode= or ,decode-only= in it cannot be given to the engine"
+            ),
+        ));
+    }
+    Ok(file)
+}
+
 fn preview_from_value(value: &Value, path: &Path) -> Result<ConfigPreview, ConfigError> {
     let root = value
         .as_object()
@@ -366,62 +524,101 @@ fn preview_from_value(value: &Value, path: &Path) -> Result<ConfigPreview, Confi
     let engine_kv = engine.get("kv").and_then(|value| value_text(value));
     let engine_gpu = engine.get("gpu").and_then(|value| value_text(value));
     let mut previews = Vec::with_capacity(models.len());
-    let mut adapter_own = Vec::new();
+    let mut adapter_indices = Vec::new();
     for (index, model) in models.iter().enumerate() {
         let object = model.as_object().ok_or_else(|| {
             ConfigError::invalid(path, format!("models[{index}] must be an object"))
         })?;
         reject_api_keys(object, path)?;
         let entry = normalized_map(object);
-        let model = entry
-            .get("model")
-            .and_then(|value| value.as_str())
-            .filter(|name| !name.trim().is_empty());
-        let base = entry
-            .get("base")
-            .and_then(|value| value.as_str())
-            .filter(|name| !name.trim().is_empty());
-        let (model_name, base_name) = match (model, base) {
-            (Some(_), Some(_)) => {
+        if entry.contains_key("base") {
+            if entry.contains_key("model") {
                 return Err(ConfigError::invalid(
                     path,
-                    format!("models[{index}] cannot set both model and base"),
+                    format!(
+                        "models[{index}].model: adapter entries cannot set both model and base"
+                    ),
                 ));
             }
-            (Some(name), None) => (name, None),
-            (None, Some(name)) => (name, Some(name.to_owned())),
-            (None, None) => {
+            let base_name = entry
+                .get("base")
+                .and_then(|value| value.as_str())
+                .filter(|name| !name.trim().is_empty())
+                .ok_or_else(|| {
+                    ConfigError::invalid(
+                        path,
+                        format!("models[{index}].base: must be a non-empty model alias"),
+                    )
+                })?
+                .to_owned();
+            let alias = entry
+                .get("alias")
+                .and_then(|value| value.as_str())
+                .filter(|name| !name.trim().is_empty())
+                .ok_or_else(|| {
+                    ConfigError::invalid(
+                        path,
+                        format!("models[{index}].alias: adapter entries require a non-empty alias"),
+                    )
+                })?
+                .to_owned();
+            let adapter_value = entry.get("adapter").ok_or_else(|| {
+                ConfigError::invalid(
+                    path,
+                    format!("models[{index}].adapter: adapter entries require an adapter"),
+                )
+            })?;
+            let adapters =
+                parse_adapter_paths(adapter_value, &format!("models[{index}].adapter"), path)?;
+            if let Some(key) = entry
+                .keys()
+                .map(String::as_str)
+                .filter(|key| {
+                    !matches!(*key, "alias" | "base" | "adapter") && !ADAPTER_OPTIONS.contains(key)
+                })
+                .min()
+            {
                 return Err(ConfigError::invalid(
                     path,
-                    format!("models[{index}] needs a model path or base"),
+                    format!("models[{index}].{key}: not allowed on an adapter entry"),
                 ));
             }
-        };
-        let adapter = entry
-            .get("adapter")
-            .and_then(|value| value.as_str())
-            .filter(|name| !name.trim().is_empty())
-            .map(str::to_owned);
-        let own_context = entry.get("max-context").and_then(|value| value_text(value));
-        let own_kv = entry.get("kv").and_then(|value| value_text(value));
-        let own_gpu = entry.get("gpu").and_then(|value| value_text(value));
-        let alias = entry.get("alias").and_then(|value| value_text(value));
-        if base_name.is_some() {
-            adapter_own.push((index, own_context, own_kv, own_gpu));
+            adapter_indices.push(index);
             previews.push(ModelPreview {
-                model: model_name.to_owned(),
-                base: base_name,
-                adapter,
-                alias,
+                model: base_name.clone(),
+                base: Some(base_name),
+                adapters,
+                alias: Some(alias),
                 context: None,
                 quantization: None,
                 devices: None,
             });
         } else {
+            let model_name = entry
+                .get("model")
+                .and_then(|value| value.as_str())
+                .filter(|name| !name.trim().is_empty())
+                .ok_or_else(|| {
+                    ConfigError::invalid(
+                        path,
+                        format!("models[{index}].model: must be a non-empty model path"),
+                    )
+                })?
+                .to_owned();
+            let adapters = match entry.get("adapter") {
+                Some(adapter_value) => {
+                    parse_adapter_paths(adapter_value, &format!("models[{index}].adapter"), path)?
+                }
+                None => Vec::new(),
+            };
+            let own_context = entry.get("max-context").and_then(|value| value_text(value));
+            let own_kv = entry.get("kv").and_then(|value| value_text(value));
+            let own_gpu = entry.get("gpu").and_then(|value| value_text(value));
+            let alias = entry.get("alias").and_then(|value| value_text(value));
             previews.push(ModelPreview {
-                model: model_name.to_owned(),
+                model: model_name,
                 base: None,
-                adapter,
+                adapters,
                 alias,
                 context: own_context.or_else(|| engine_context.clone()),
                 quantization: own_kv.or_else(|| engine_kv.clone()),
@@ -429,32 +626,56 @@ fn preview_from_value(value: &Value, path: &Path) -> Result<ConfigPreview, Confi
             });
         }
     }
-    for (index, own_context, own_kv, own_gpu) in adapter_own {
-        let base_alias = previews[index].base.as_deref();
-        let mut matches = previews.iter().filter(|candidate| {
-            candidate.base.is_none() && candidate.alias.as_deref() == base_alias
-        });
-        let (base_context, base_kv, base_gpu) = matches
-            .next()
-            .filter(|_| matches.next().is_none())
-            .map(|base| {
-                (
-                    base.context.clone(),
-                    base.quantization.clone(),
-                    base.devices.clone(),
-                )
-            })
-            .unwrap_or((None, None, None));
-        previews[index].context = own_context
-            .or(base_context)
-            .or_else(|| engine_context.clone());
-        previews[index].quantization = own_kv.or(base_kv).or_else(|| engine_kv.clone());
-        previews[index].devices = own_gpu.or(base_gpu).or_else(|| engine_gpu.clone());
+    for index in adapter_indices {
+        let alias = previews[index].alias.as_deref().unwrap_or_default();
+        if previews.iter().enumerate().any(|(other_index, other)| {
+            other_index != index && other.alias.as_deref() == Some(alias)
+        }) {
+            return Err(ConfigError::invalid(
+                path,
+                format!("models[{index}].alias: duplicate alias {alias:?}"),
+            ));
+        }
+        let base_alias = previews[index].base.as_deref().unwrap_or_default();
+        let Some(candidate) = previews
+            .iter()
+            .find(|candidate| candidate.alias.as_deref() == Some(base_alias))
+        else {
+            return Err(ConfigError::invalid(
+                path,
+                format!("models[{index}].base: no model entry has alias {base_alias:?}"),
+            ));
+        };
+        if candidate.base.is_some() {
+            return Err(ConfigError::invalid(
+                path,
+                format!(
+                    "models[{index}].base: {base_alias:?} is an adapter entry, not a model entry"
+                ),
+            ));
+        }
+        let (context, quantization, devices) = (
+            candidate.context.clone(),
+            candidate.quantization.clone(),
+            candidate.devices.clone(),
+        );
+        previews[index].context = context;
+        previews[index].quantization = quantization;
+        previews[index].devices = devices;
     }
     Ok(ConfigPreview {
         path: path.to_path_buf(),
         host: server.get("host").and_then(|value| value_text(value)),
-        port: server.get("port").and_then(|value| value_text(value)),
+        port: server
+            .get("port")
+            .and_then(|value| value_text(value))
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty()),
+        listen_fd: server
+            .get("listen-fd")
+            .and_then(|value| value_text(value))
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty()),
         models: previews,
     })
 }
@@ -641,18 +862,19 @@ terminal = "never"
         assert_eq!(preview.models.len(), 2);
         assert_eq!(preview.models[0].alias.as_deref(), Some("Qwen4"));
         assert_eq!(preview.models[0].base, None);
+        assert!(preview.models[0].adapters.is_empty());
         let adapted = &preview.models[1];
         assert_eq!(adapted.alias.as_deref(), Some("Qwen4-pi"));
         assert_eq!(adapted.base.as_deref(), Some("Qwen4"));
         assert_eq!(adapted.model, "Qwen4");
         assert_eq!(
-            adapted.adapter.as_deref(),
-            Some("loras/pi/adapter_model.safetensors")
+            adapted.adapters,
+            vec!["loras/pi/adapter_model.safetensors".to_owned()]
         );
     }
 
     #[test]
-    fn adapter_inherits_base_settings_and_allows_overrides() {
+    fn adapter_inherits_base_settings_including_engine_and_forward_ref() {
         let temporary = tempdir().unwrap();
         let file = temporary.path().join("basalt_config.adapter_inherit.json");
         write(
@@ -662,31 +884,268 @@ terminal = "never"
               "engine": { "max-context": 4096, "kv": "f16", "gpu": [0] },
               "models": [
                 {
+                  "alias": "Qwen4-pi",
+                  "base": "Qwen4",
+                  "adapter": "loras/pi/adapter_model.safetensors"
+                },
+                {
                   "alias": "Qwen4",
                   "model": "models/qwen4.basalt",
                   "max-context": 16384,
-                  "kv": "q8_0",
                   "gpu": [0, 1]
-                },
-                {
-                  "alias": "Qwen4-pi",
-                  "base": "Qwen4",
-                  "adapter": "loras/pi/adapter_model.safetensors",
-                  "kv": "q4_0"
                 }
               ]
             }"#,
         );
         let preview = read_basalt_config(&file).unwrap();
         assert_eq!(preview.models.len(), 2);
-        let adapted = &preview.models[1];
+        let adapted = &preview.models[0];
         assert_eq!(
-            adapted.adapter.as_deref(),
-            Some("loras/pi/adapter_model.safetensors")
+            adapted.adapters,
+            vec!["loras/pi/adapter_model.safetensors".to_owned()]
         );
         assert_eq!(adapted.context.as_deref(), Some("16384"));
-        assert_eq!(adapted.quantization.as_deref(), Some("q4_0"));
+        assert_eq!(adapted.quantization.as_deref(), Some("f16"));
         assert_eq!(adapted.devices.as_deref(), Some("0,1"));
+    }
+
+    #[test]
+    fn adapter_allows_sampling_and_thinking_options() {
+        let temporary = tempdir().unwrap();
+        let file = temporary.path().join("basalt_config.adapter_opts.json");
+        write(
+            &file,
+            r#"{
+              "version": 2,
+              "models": [
+                { "alias": "Qwen4", "model": "models/qwen4.basalt" },
+                {
+                  "alias": "Qwen4-pi",
+                  "base": "Qwen4",
+                  "adapter": "loras/pi.safetensors",
+                  "temperature": 0.7,
+                  "reasoning-effort": "high",
+                  "fit-max-tokens": true
+                }
+              ]
+            }"#,
+        );
+        let preview = read_basalt_config(&file).unwrap();
+        assert_eq!(preview.models[1].alias.as_deref(), Some("Qwen4-pi"));
+    }
+
+    #[test]
+    fn adapter_rejects_disallowed_engine_keys() {
+        for key in ["kv", "gpu", "max-context", "max-running"] {
+            let temporary = tempdir().unwrap();
+            let file = temporary.path().join("basalt_config.json");
+            write(
+                &file,
+                format!(
+                    r#"{{
+                      "version": 2,
+                      "models": [
+                        {{ "alias": "A", "model": "m.basalt" }},
+                        {{ "alias": "B", "base": "A", "adapter": "a", "{key}": 1 }}
+                      ]
+                    }}"#
+                ),
+            );
+            let error = read_basalt_config(&file).unwrap_err().to_string();
+            assert!(
+                error.contains("models[1]") && error.contains(key),
+                "key={key} error={error}"
+            );
+        }
+    }
+
+    #[test]
+    fn differential_adapter_validation_cases() {
+        let temporary = tempdir().unwrap();
+        let file = temporary.path().join("basalt_config.json");
+
+        // 1. Valid basic adapter
+        write(
+            &file,
+            r#"{"version":2,"models":[{"alias":"A","model":"m.basalt"},{"alias":"B","base":"A","adapter":"a"}]}"#,
+        );
+        let preview = read_basalt_config(&file).unwrap();
+        assert_eq!(preview.models[1].adapters, vec!["a".to_owned()]);
+
+        // 2. Disallowed "kv": "int8"
+        write(
+            &file,
+            r#"{"version":2,"models":[{"alias":"A","model":"m.basalt"},{"alias":"B","base":"A","adapter":"a","kv":"int8"}]}"#,
+        );
+        let err = read_basalt_config(&file).unwrap_err().to_string();
+        assert!(err.contains("models[1].kv"), "{err}");
+
+        // 3. Unknown "base": "Z"
+        write(
+            &file,
+            r#"{"version":2,"models":[{"alias":"A","model":"m.basalt"},{"alias":"B","base":"Z","adapter":"a"}]}"#,
+        );
+        let err = read_basalt_config(&file).unwrap_err().to_string();
+        assert!(err.contains("models[1].base"), "{err}");
+
+        // 4. "model": "" with "base"
+        write(
+            &file,
+            r#"{"version":2,"models":[{"alias":"A","model":"m.basalt"},{"alias":"B","base":"A","model":"","adapter":"a"}]}"#,
+        );
+        let err = read_basalt_config(&file).unwrap_err().to_string();
+        assert!(err.contains("models[1].model"), "{err}");
+
+        // 5. "model": "x" with "base"
+        write(
+            &file,
+            r#"{"version":2,"models":[{"alias":"A","model":"m.basalt"},{"alias":"B","base":"A","model":"x","adapter":"a"}]}"#,
+        );
+        let err = read_basalt_config(&file).unwrap_err().to_string();
+        assert!(
+            err.contains("models[1].model") && err.contains("cannot set both model and base"),
+            "{err}"
+        );
+
+        // 6. {"alias":"B","model":"m.basalt","base":""}
+        write(
+            &file,
+            r#"{"version":2,"models":[{"alias":"B","model":"m.basalt","base":""}]}"#,
+        );
+        let err = read_basalt_config(&file).unwrap_err().to_string();
+        assert!(err.contains("models[0].model"), "{err}");
+
+        // 7. {"model":""}
+        write(&file, r#"{"version":2,"models":[{"model":""}]}"#);
+        let err = read_basalt_config(&file).unwrap_err().to_string();
+        assert!(err.contains("models[0].model"), "{err}");
+
+        // 8. adapter: []
+        write(
+            &file,
+            r#"{"version":2,"models":[{"alias":"A","model":"m.basalt"},{"alias":"B","base":"A","adapter":[]}]}"#,
+        );
+        let err = read_basalt_config(&file).unwrap_err().to_string();
+        assert!(err.contains("models[1].adapter"), "{err}");
+
+        // 9. adapter: [{"file":"a"}]
+        write(
+            &file,
+            r#"{"version":2,"models":[{"alias":"A","model":"m.basalt"},{"alias":"B","base":"A","adapter":[{"file":"a"}]}]}"#,
+        );
+        let preview = read_basalt_config(&file).unwrap();
+        assert_eq!(preview.models[1].adapters, vec!["a".to_owned()]);
+
+        // 10. missing adapter
+        write(
+            &file,
+            r#"{"version":2,"models":[{"alias":"A","model":"m.basalt"},{"alias":"B","base":"A"}]}"#,
+        );
+        let err = read_basalt_config(&file).unwrap_err().to_string();
+        assert!(err.contains("models[1].adapter"), "{err}");
+
+        // 11. missing alias
+        write(
+            &file,
+            r#"{"version":2,"models":[{"alias":"A","model":"m.basalt"},{"base":"A","adapter":"a"}]}"#,
+        );
+        let err = read_basalt_config(&file).unwrap_err().to_string();
+        assert!(err.contains("models[1].alias"), "{err}");
+
+        // 12. duplicate alias
+        write(
+            &file,
+            r#"{"version":2,"models":[{"alias":"A","model":"m.basalt"},{"alias":"A","base":"A","adapter":"a"}]}"#,
+        );
+        let err = read_basalt_config(&file).unwrap_err().to_string();
+        assert!(err.contains("models[1].alias"), "{err}");
+    }
+
+    #[test]
+    fn adapter_edge_cases_and_server_port_trimming() {
+        let temporary = tempdir().unwrap();
+        let file = temporary.path().join("basalt_config.json");
+
+        // Base pointing to another adapter
+        write(
+            &file,
+            r#"{
+              "version": 2,
+              "models": [
+                {"alias":"A","model":"m.basalt"},
+                {"alias":"B","base":"A","adapter":"a"},
+                {"alias":"C","base":"B","adapter":"b"}
+              ]
+            }"#,
+        );
+        let err = read_basalt_config(&file).unwrap_err().to_string();
+        assert!(err.contains("models[2].base"), "{err}");
+
+        // Mixed adapter list (string + object) and trimmed port + listen-fd
+        write(
+            &file,
+            r#"{
+              "version": 2,
+              "server": {"port": " 9000 ", "listen-fd": " 3 "},
+              "models": [
+                {"alias":"A","model":"m.basalt"},
+                {"alias":"B","base":"A","adapter":["a", {"file":"b.gguf","scale":0.8,"layers":[0,3],"mode":"project","decode-only":false}]}
+              ]
+            }"#,
+        );
+        let preview = read_basalt_config(&file).unwrap();
+        assert_eq!(preview.port.as_deref(), Some("9000"));
+        assert_eq!(preview.listen_fd.as_deref(), Some("3"));
+        assert_eq!(
+            preview.models[1].adapters,
+            vec!["a".to_owned(), "b.gguf".to_owned()]
+        );
+
+        // Model entry with model + adapter without base
+        write(
+            &file,
+            r#"{"version":2,"models":[{"model":"m.basalt","adapter":["a",{"file":"b"}]}]}"#,
+        );
+        let preview = read_basalt_config(&file).unwrap();
+        assert_eq!(
+            preview.models[0].adapters,
+            vec!["a".to_owned(), "b".to_owned()]
+        );
+
+        // Invalid adapter item cases
+        for (label, adapter_json) in [
+            (
+                "decode-only mismatch",
+                r#"[{"file":"a","decode-only":true},{"file":"b"}]"#,
+            ),
+            ("zero scale", r#"{"file":"a","scale":0}"#),
+            ("bool scale", r#"{"file":"a","scale":true}"#),
+            ("string scale", r#"{"file":"a","scale":"1.0"}"#),
+            ("reversed layers", r#"{"file":"a","layers":[4,2]}"#),
+            ("float layers", r#"{"file":"a","layers":[0.0,2]}"#),
+            ("bool layers", r#"{"file":"a","layers":[false,true]}"#),
+            ("bad mode", r#"{"file":"a","mode":"mul"}"#),
+            ("comma name", r#""foo,name=bar""#),
+            ("comma scale", r#""foo,scale=1""#),
+            ("comma layers", r#""foo,layers=0-1""#),
+            ("comma mode", r#""foo,mode=add""#),
+            ("comma decode-only", r#""foo,decode-only=1""#),
+            ("unknown key", r#"{"file":"a","bogus":1}"#),
+            ("newline file", r#""foo\nbar""#),
+            ("null adapter", "null"),
+        ] {
+            write(
+                &file,
+                format!(
+                    r#"{{"version":2,"models":[{{"model":"m.basalt","adapter":{adapter_json}}}]}}"#
+                ),
+            );
+            let err = read_basalt_config(&file).unwrap_err().to_string();
+            assert!(
+                err.contains("models[0].adapter"),
+                "case={label} error={err}"
+            );
+        }
     }
 
     #[test]
@@ -730,6 +1189,20 @@ terminal = "never"
         assert!(is_totals_file(Path::new("basalt_config.totals.json")));
         assert!(!is_totals_file(Path::new("basalt_config.model.json")));
         assert!(!is_totals_file(Path::new("basalt_config.totalsmith.json")));
+
+        let temporary = tempdir().unwrap();
+        let root = temporary.path();
+        write(
+            &root.join("basalt_config.prev.json"),
+            r#"{"version":2,"models":[{"model":"m.basalt"}]}"#,
+        );
+        let config = BexeConfig {
+            config_dir: root.to_path_buf(),
+            ..BexeConfig::default()
+        };
+        let entries = discover(&config).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].path().ends_with("basalt_config.prev.json"));
     }
 
     #[test]
