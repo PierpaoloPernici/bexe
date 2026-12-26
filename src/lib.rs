@@ -6,6 +6,7 @@ pub mod launcher;
 mod logs;
 pub mod models;
 pub mod platform;
+mod status;
 mod telemetry;
 pub mod tui;
 pub mod validate;

@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- After editing, the terminal follows the selected configuration even when the edited file leaves the search results.
+- Loading and unloading take priority over stale model failures. Terminal reports omit control-only names and avoid naming a busy model when metrics are missing.
+- Plain launches recognize colored and carriage-return progress lines while preserving raw output. The ready signal clears stale loading progress.
+
+- Rex and Orca now show `basalt · Waiting` without a model name when Basalt has no model loaded.
+- Rex and Orca report `working` when Basalt confirms activity even if metrics are missing or another model has failed.
+
+### Changed
+
+- Expanded terminal integration (Rex and Orca): OSC 2 titles now carry the active model and phase (`basalt · Qwen4-35B · Loading 42%`, `basalt · Qwen4-35B · 125 tok/s`), while OSC 7501 reports add loading `progress`, richer states and messages for the picker, validation, startup, loading, prefill, generation, queued requests, unloading, inactivity, sleep and exit. Reports use one shared rule for TUI and plain launches, emit only live rates, preserve the last status on unknown telemetry, keep the final outcome until returning to the picker and remove control characters and enforce protocol limits.
+
 ## v0.2.1
 
 First-class adapters.

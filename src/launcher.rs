@@ -1,21 +1,21 @@
 //! Basalt process construction and direct local launches.
 
 use crate::config::{BexeConfig, ConfigPreview};
-use crate::integration::terminal::TerminalReporter;
+use crate::integration::terminal::{
+    SessionReportState, TerminalReport, TerminalReporter, start_serving_inherited_report,
+    start_serving_report,
+};
 use crate::models::{api_key_configured, read_api_key};
-use crate::telemetry::Monitor;
+use crate::telemetry::{Monitor, Snapshot};
 use crate::{
-    logs::{self, Logs},
+    logs::{self, LogStatus, Logs},
     platform,
 };
 use std::ffi::OsString;
 use std::{
-    io::{self, BufRead, BufReader, Write},
+    io::{self, Write},
     process::{Child, Command, ExitStatus, Stdio},
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Mutex},
     thread,
     time::{Duration, Instant},
 };
@@ -194,6 +194,7 @@ pub fn run_plain(
         .then(|| effective_api_key(config, forwarded));
     run_plain_command(
         &mut cmd,
+        preview,
         &listener,
         shutdown,
         monitor_key,
@@ -207,6 +208,7 @@ pub fn run_plain(
 #[allow(clippy::too_many_arguments)]
 fn run_plain_command<O, E, R>(
     cmd: &mut Command,
+    preview: &ConfigPreview,
     listener: &Listener,
     shutdown: &platform::Shutdown,
     mut monitor_key: Option<String>,
@@ -220,14 +222,12 @@ where
     E: Write + Send + 'static,
     R: Write,
 {
-    match listener {
-        Listener::Address { host, port } => {
-            reports.write_start_serving(osc_out, host.as_deref(), *port);
-        }
-        Listener::InheritedFd(fd) => {
-            reports.write_start_serving_inherited(osc_out, fd);
-        }
-    }
+    reports.begin_session();
+    let startup = match listener {
+        Listener::Address { host, port } => start_serving_report(host.as_deref(), *port),
+        Listener::InheritedFd(fd) => start_serving_inherited_report(fd),
+    };
+    reports.write_session_report(osc_out, &startup, Instant::now());
     platform::isolate(cmd);
     let mut child = match cmd
         .env("PYTHONUNBUFFERED", "1")
@@ -238,33 +238,39 @@ where
     {
         Ok(child) => child,
         Err(error) => {
-            reports.write_start_failure(osc_out, &error);
+            reports.write_final_report(osc_out, &TerminalReport::start_failure(), Instant::now());
             return Err(error);
         }
     };
 
     let mut tree_guard = platform::ProcessTreeGuard::new_for(&child);
-    let ready = Arc::new(AtomicBool::new(false));
-    let out_reader = forward_stream(child.stdout.take().unwrap(), stdout_out, ready.clone());
-    let err_reader = forward_stream(child.stderr.take().unwrap(), stderr_out, ready.clone());
+    let log_status = Arc::new(Mutex::new(LogStatus::default()));
+    let out_reader = forward_stream(child.stdout.take().unwrap(), stdout_out, log_status.clone());
+    let err_reader = forward_stream(child.stderr.take().unwrap(), stderr_out, log_status.clone());
+    let mut snapshot = Snapshot::default();
+    let mut report_state = SessionReportState::new(startup);
 
     let mut stopping: Option<Instant> = None;
     let mut monitor = None;
     let status = loop {
-        if ready.load(Ordering::Relaxed) {
-            reports.write_mark_ready(osc_out);
-            if let Listener::Address { host, port } = listener
-                && let Some(key) = monitor_key.take()
-            {
-                monitor = Some(Monitor::start(host.as_deref(), *port, key));
-            }
-            if let Some(busy) = monitor
-                .as_ref()
-                .and_then(Monitor::latest)
-                .and_then(|s| s.busy())
-            {
-                reports.write_mark_activity(osc_out, busy);
-            }
+        let (ready, progress) = {
+            let status = log_status.lock().unwrap();
+            (status.ready, status.progress.clone())
+        };
+        if ready
+            && monitor.is_none()
+            && let Listener::Address { host, port } = listener
+            && let Some(key) = monitor_key.take()
+        {
+            monitor = Some(Monitor::start(host.as_deref(), *port, key));
+        }
+        if let Some(sample) = monitor.as_ref().and_then(Monitor::latest) {
+            snapshot = sample;
+        }
+        if let Some(report) =
+            report_state.next(&snapshot, preview, progress.as_deref(), ready, None)
+        {
+            reports.write_session_report(osc_out, &report, Instant::now());
         }
         if let Some(status) = child.try_wait()? {
             break status;
@@ -283,43 +289,36 @@ where
     tree_guard.close();
     let _ = out_reader.join();
     let _ = err_reader.join();
-    if ready.load(Ordering::Relaxed) {
-        reports.write_mark_ready(osc_out);
-    }
 
     let code = platform::exit_code(status);
-    reports.write_exit(osc_out, code);
+    reports.write_final_report(osc_out, &TerminalReport::exit(code), Instant::now());
     Ok(code)
 }
 
 fn forward_stream<R, W>(
     input: R,
     output: Arc<Mutex<W>>,
-    ready: Arc<AtomicBool>,
+    log_status: Arc<Mutex<LogStatus>>,
 ) -> thread::JoinHandle<()>
 where
     R: io::Read + Send + 'static,
     W: Write + Send + 'static,
 {
     thread::spawn(move || {
-        let mut reader = BufReader::new(input);
-        let mut line = Vec::new();
-        while let Ok(read) = reader.read_until(b'\n', &mut line) {
-            if read == 0 {
-                break;
-            }
-            if !ready.load(Ordering::Relaxed) {
-                let text = String::from_utf8_lossy(&line);
-                if text.starts_with("[server] ready ") {
-                    ready.store(true, Ordering::Relaxed);
+        logs::read_stream(
+            input,
+            |raw| {
+                if let Ok(mut out) = output.lock() {
+                    let _ = out.write_all(raw);
+                    let _ = out.flush();
                 }
-            }
-            if let Ok(mut out) = output.lock() {
-                let _ = out.write_all(&line);
-                let _ = out.flush();
-            }
-            line.clear();
-        }
+            },
+            |line| {
+                if let Ok(mut status) = log_status.lock() {
+                    status.observe(&line);
+                }
+            },
+        );
     })
 }
 
@@ -397,6 +396,21 @@ impl Drop for Server {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plain_forwarder_preserves_raw_output_and_tracks_colored_cr_records() {
+        let raw = b"\x1b[32m[server] loading model weights 42%\x1b[0m\r\x1b[1m[server] ready http://localhost\x1b[0m\rpartial";
+        let out = Arc::new(Mutex::new(Vec::new()));
+        let status = Arc::new(Mutex::new(LogStatus::default()));
+        forward_stream(&raw[..], out.clone(), status.clone())
+            .join()
+            .unwrap();
+        assert_eq!(*out.lock().unwrap(), raw);
+        let status = status.lock().unwrap();
+        assert!(status.ready);
+        assert!(status.progress.is_none());
+    }
+
     use crate::config::TerminalMode;
     use std::path::{Path, PathBuf};
 
@@ -689,11 +703,13 @@ mod tests {
             stdout_is_terminal: true,
         };
 
-        // Inside a supported terminal: emits starting, working, ready, stopped/done on exit 0.
+        // Inside a supported terminal: emits starting, loading progress before
+        // the ready signal, and stopped/done on exit 0.
+
         let mut cmd = Command::new("sh");
         cmd.args([
             "-c",
-            "echo '[server] ready http://localhost:9000'; echo errline >&2; exit 0",
+            "echo '[server] loading model weights 42%'; sleep 0.2; echo '[server] ready http://localhost:9000'; sleep 0.2; echo errline >&2; exit 0",
         ]);
         let stdout = Arc::new(Mutex::new(Vec::<u8>::new()));
         let stderr = Arc::new(Mutex::new(Vec::<u8>::new()));
@@ -701,6 +717,7 @@ mod tests {
         let mut reports = TerminalReporter::new(TerminalMode::Auto, make_env(Some("rex")));
         let code = run_plain_command(
             &mut cmd,
+            &preview(),
             &Listener::Address {
                 host: Some("0.0.0.0".to_owned()),
                 port: 9000,
@@ -717,11 +734,15 @@ mod tests {
         assert!(String::from_utf8_lossy(&stdout.lock().unwrap()).contains("[server] ready "));
         assert!(String::from_utf8_lossy(&stderr.lock().unwrap()).contains("errline"));
         let osc_text = String::from_utf8(osc).unwrap();
-        assert!(osc_text.contains("\x1b]2;basalt \u{00b7} starting\x07"));
-        assert!(osc_text.contains("\x1b]7501;state=working:app=log:msg="));
-        assert!(osc_text.contains("\x1b]2;basalt \u{00b7} ready\x07"));
-        assert!(osc_text.contains("\x1b]2;basalt \u{00b7} stopped\x07"));
-        assert!(osc_text.contains("\x1b]7501;state=done:app=log:msg="));
+        assert!(osc_text.contains("\x1b]2;basalt \u{00b7} Starting\x07"));
+        assert!(osc_text.contains(&format_status(
+            ReportStatus::Working,
+            "Starting Basalt \u{00b7} serving on http://localhost:9000"
+        )));
+        assert!(osc_text.contains("\x1b]7501;state=working:app=log:progress=42:msg="));
+        assert!(!osc_text.contains("basalt \u{00b7} ready"));
+        assert!(osc_text.contains("\x1b]2;basalt \u{00b7} Stopped\x07"));
+        assert!(osc_text.contains(&format_status(ReportStatus::Done, "The server stopped")));
 
         // Inherited socket: reports fd, marks ready, drains streams, propagates code, no monitor.
         let mut cmd = Command::new("sh");
@@ -732,6 +753,7 @@ mod tests {
         let mut reports = TerminalReporter::new(TerminalMode::Auto, make_env(Some("rex")));
         let code = run_plain_command(
             &mut cmd,
+            &preview(),
             &Listener::InheritedFd("3".to_owned()),
             &shutdown,
             Some("unused-secret".to_owned()),
@@ -745,13 +767,12 @@ mod tests {
         assert!(String::from_utf8_lossy(&stdout.lock().unwrap()).contains("[server] ready fd=3"));
         assert!(String::from_utf8_lossy(&stderr.lock().unwrap()).contains("fderr"));
         let osc_text = String::from_utf8(osc).unwrap();
-        assert!(osc_text.contains("\x1b]2;basalt \u{00b7} starting\x07"));
+        assert!(osc_text.contains("\x1b]2;basalt \u{00b7} Starting\x07"));
         assert!(osc_text.contains(&format_status(
             ReportStatus::Working,
-            "serving on inherited socket (fd 3)"
+            "Starting Basalt \u{00b7} serving on inherited socket (fd 3)"
         )));
-        assert!(osc_text.contains("\x1b]2;basalt \u{00b7} ready\x07"));
-        assert!(osc_text.contains("\x1b]7501;state=done:app=log:msg="));
+        assert!(osc_text.contains(&format_status(ReportStatus::Done, "The server stopped")));
 
         // Outside a supported terminal: no OSC sequences, exit code 7 propagated.
         let mut cmd = Command::new("sh");
@@ -762,6 +783,7 @@ mod tests {
         let mut reports = TerminalReporter::new(TerminalMode::Auto, make_env(None));
         let code = run_plain_command(
             &mut cmd,
+            &preview(),
             &Listener::Address {
                 host: None,
                 port: 8080,
@@ -784,6 +806,7 @@ mod tests {
         let mut reports = TerminalReporter::new(TerminalMode::Auto, make_env(Some("Orca")));
         let code = run_plain_command(
             &mut cmd,
+            &preview(),
             &Listener::Address {
                 host: None,
                 port: 8080,
@@ -800,7 +823,7 @@ mod tests {
         assert!(
             String::from_utf8(osc)
                 .unwrap()
-                .contains("state=idle:app=log:")
+                .contains(&format_status(ReportStatus::Idle, "Stopped (Ctrl+C)"))
         );
 
         // Signal termination (SIGTERM -> 143) maps to idle.
@@ -810,6 +833,7 @@ mod tests {
         let mut reports = TerminalReporter::new(TerminalMode::Auto, make_env(Some("rex")));
         let code = run_plain_command(
             &mut cmd,
+            &preview(),
             &Listener::Address {
                 host: None,
                 port: 8080,
@@ -826,7 +850,45 @@ mod tests {
         assert!(
             String::from_utf8(osc)
                 .unwrap()
-                .contains("state=idle:app=log:")
+                .contains(&format_status(ReportStatus::Idle, "Stopped (SIGTERM)"))
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_plain_spawn_failure_reports_error_without_raw_os_text() {
+        use crate::integration::terminal::{ReportStatus, TerminalEnv, format_status};
+        let shutdown = platform::Shutdown::new().unwrap();
+        let mut cmd = Command::new("/nonexistent/bexe-test-basalt");
+        let mut osc = Vec::new();
+        let mut reports = TerminalReporter::new(
+            TerminalMode::Auto,
+            TerminalEnv {
+                term_program: Some("Orca".to_owned()),
+                stdout_is_terminal: true,
+            },
+        );
+        let result = run_plain_command(
+            &mut cmd,
+            &preview(),
+            &Listener::Address {
+                host: None,
+                port: 8080,
+            },
+            &shutdown,
+            None,
+            &mut reports,
+            Arc::new(Mutex::new(Vec::<u8>::new())),
+            Arc::new(Mutex::new(Vec::<u8>::new())),
+            &mut osc,
+        );
+        assert!(result.is_err());
+        let text = String::from_utf8(osc).unwrap();
+        assert!(text.contains(&format_status(
+            ReportStatus::Error,
+            "Failed to start server"
+        )));
+        assert!(!text.contains("No such file"));
+        assert!(!text.contains("/nonexistent"));
     }
 }

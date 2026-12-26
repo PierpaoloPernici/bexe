@@ -244,15 +244,15 @@ Terminal integration is optional and runs strictly inside the current terminal. 
 
 Bexe recognizes Rex and Orca through `TERM_PROGRAM` (case-insensitive). Both use the same OSC Program Status Protocol. Bexe sends titles and status reports only when standard output is a terminal and reporting is enabled. Redirecting stdout to a file or pipe suppresses these sequences even with `terminal = "always"`.
 
-- **OSC 2 titles:** `basalt · starting`, `basalt · ready`, `basalt · stopped`, or `basalt · failed (<code>)`.
-- **OSC 7501 Program Status Protocol** (`app=log`, Base64 UTF-8 messages):
-  - `working` during startup, model loading, prompt processing, generation or queued requests.
-  - `idle` when Basalt reports no work. Missing activity data preserves the last status.
-  - `done` when Basalt exits with code `0`.
-  - `idle` on intentional interruption (exit codes `130` or `143`).
-  - `error` on start failures or other non-zero exit codes.
+- **OSC 2 titles:** `basalt · <model> · <phase>` during a session (for example `basalt · Qwen4-35B · Loading 42%` or `basalt · Qwen4-35B · 125 tok/s`), or a generic `basalt · <phase>` title when the active model is ambiguous. The picker uses `bexe · <phase>` titles such as `bexe · Choose a configuration` and validation verdicts.
+- **OSC 7501 Program Status Protocol** (`app=log`, Base64 UTF-8 messages, always with `state`, `app` and `msg`; loading reports add `progress` 0–100 when a percentage is confirmed):
+  - `idle` in the picker (`Choose a configuration`, `Configuration valid`, `Configuration invalid`, `Validation unavailable`) and when Basalt confirms no activity (`<model> ready`, `Model sleeping`, `Waiting for requests`).
+  - `working` for validation, startup (`Starting Basalt` with the listening address), confirmed model loading (`Loading <model> · 42%`), prompt processing, generation with the live rate (`Generating · 125 tok/s`), multiple active or queued requests (`2 active · 3 queued`) and unloading (`Unloading model`).
+  - `done` when Basalt exits with code `0` (`The server stopped`).
+  - `idle` on intentional interruption (`Stopped (Ctrl+C)` for 130, `Stopped (SIGTERM)` for 143).
+  - `error` on start failures (`Failed to start server`) or other non-zero exit codes (`Server exited with code 1`).
 
-Set `terminal = "never"` in `bexe.toml` to disable all terminal escape sequences.
+Loading percentages prefer `/health`, then `live.load.percent` from `/metrics`, then a current Basalt loading log line; values are truncated to whole percentages and `progress` is removed when the phase changes or no valid percentage is available. Only live rates are reported, never previous requests or invented counters. Confirmed activity keeps the session working even when `/metrics` is missing or another model has failed. If activity is unknown or telemetry is unauthorized, Bexe preserves the previous status. The final outcome stays until the user returns to the picker. Control characters are removed from titles and messages, and title/message lengths respect the protocol limits. Set `terminal = "never"` in `bexe.toml` to disable all terminal escape sequences.
 
 ## Development
 

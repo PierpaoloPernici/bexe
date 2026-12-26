@@ -2,10 +2,10 @@ use super::theme;
 use super::*;
 use crate::{
     config::BexeConfig,
-    integration::terminal::TerminalReporter,
+    integration::terminal::{self, TerminalReporter},
     launcher::{self, Server},
     logs::Logs,
-    models as model_api, platform,
+    models as model_api, platform, status,
     telemetry::{Monitor, Snapshot},
 };
 use crossterm::event::{KeyCode, KeyEventKind, KeyModifiers};
@@ -95,11 +95,11 @@ struct Redraw {
 impl Redraw {
     fn due(&self, view: &View, logs: &Logs, now: Instant) -> bool {
         self.last_frame.is_none()
-            || self.progress != logs.progress
+            || self.progress != logs.status.progress
             || (self.log_count != logs.count
                 && (view.panel == Panel::Logs
                     || view.status.is_some()
-                    || logs.generation != view.generation))
+                    || logs.status.generation != view.generation))
             || self.wait(view, now).is_zero()
     }
 
@@ -131,28 +131,38 @@ pub(super) fn run(
 ) -> io::Result<i32> {
     let logs = Arc::new(Mutex::new(Logs::default()));
     let listener = launcher::effective_listener(preview, forwarded);
-    let mut view = match &listener {
+    reports.begin_session();
+    let (mut view, startup) = match &listener {
         launcher::Listener::Address { host, port } => {
-            reports.start_serving(host.as_deref(), *port);
-            View {
-                display,
-                effective_port: Some(port.to_string()),
-                inherited_socket: None,
-                return_to_picker,
-                ..Default::default()
-            }
+            let startup = terminal::start_serving_report(host.as_deref(), *port);
+            reports.write_session_report_stdout(&startup);
+            (
+                View {
+                    display,
+                    effective_port: Some(port.to_string()),
+                    inherited_socket: None,
+                    return_to_picker,
+                    ..Default::default()
+                },
+                startup,
+            )
         }
         launcher::Listener::InheritedFd(fd) => {
-            reports.start_serving_inherited(fd);
-            View {
-                display,
-                effective_port: None,
-                inherited_socket: Some(fd.clone()),
-                return_to_picker,
-                ..Default::default()
-            }
+            let startup = terminal::start_serving_inherited_report(fd);
+            reports.write_session_report_stdout(&startup);
+            (
+                View {
+                    display,
+                    effective_port: None,
+                    inherited_socket: Some(fd.clone()),
+                    return_to_picker,
+                    ..Default::default()
+                },
+                startup,
+            )
         }
     };
+    let mut report_state = terminal::SessionReportState::new(startup);
     let mut exit_code = 1;
     let mut server = match Server::start(config, preview, forwarded, &logs) {
         Ok(server) => Some(server),
@@ -161,7 +171,7 @@ pub(super) fn run(
                 .unwrap()
                 .push(format!("basalt launch: error: {e}"));
             view.status = Some("Failed to start".into());
-            reports.report_start_failure(&e);
+            reports.write_final_report_stdout(&terminal::TerminalReport::start_failure());
             None
         }
     };
@@ -200,7 +210,7 @@ pub(super) fn run(
                 server = None;
                 monitor = None;
                 view.snapshot = Snapshot::default();
-                reports.report_exit(code);
+                reports.write_final_report_stdout(&terminal::TerminalReport::exit(code));
             } else if process.timed_out() || (shutdown.requested() && !view.stopping) {
                 dirty = true;
                 process.stop()?;
@@ -213,9 +223,8 @@ pub(super) fn run(
         if shutdown.requested() && server.is_none() {
             return Ok(exit_code);
         }
-        if server.is_some() && monitor.is_none() && logs.lock().unwrap().ready {
+        if server.is_some() && monitor.is_none() && logs.lock().unwrap().status.ready {
             dirty = true;
-            reports.mark_ready();
             if let launcher::Listener::Address { host, port } = &listener
                 && let Some(key) = key.as_ref()
             {
@@ -224,9 +233,6 @@ pub(super) fn run(
         }
         if let Some(sample) = monitor.as_ref().and_then(Monitor::latest) {
             dirty = true;
-            if let Some(busy) = sample.busy() {
-                reports.mark_activity(busy);
-            }
             view.hardware_state
                 .record(sample.metrics.as_ref(), Instant::now());
             view.snapshot = sample;
@@ -270,14 +276,29 @@ pub(super) fn run(
                 }
             }
         }
+        if server.is_some() {
+            let (ready, progress) = {
+                let logs = logs.lock().unwrap();
+                (logs.status.ready, logs.status.progress.clone())
+            };
+            if let Some(report) = report_state.next(
+                &view.snapshot,
+                preview,
+                progress.as_deref(),
+                ready,
+                view.pending_model.as_ref(),
+            ) {
+                reports.write_session_report_stdout(&report);
+            }
+        }
         let now = Instant::now();
         if dirty || redraw.due(&view, &logs.lock().unwrap(), now) {
             terminal.draw(|frame| {
                 {
                     let logs = logs.lock().unwrap();
                     redraw.log_count = logs.count;
-                    if redraw.progress != logs.progress {
-                        redraw.progress.clone_from(&logs.progress);
+                    if redraw.progress != logs.status.progress {
+                        redraw.progress.clone_from(&logs.status.progress);
                     }
                     draw(frame, preview, &mut view, &logs);
                 }
@@ -693,74 +714,27 @@ fn home_context<'a>(
     pending: Option<&model_api::PendingCommand>,
     display: DisplayOptions,
 ) -> home::Context<'a> {
-    let models = snapshot.models.as_deref().unwrap_or_default();
-    let health = snapshot.health.as_ref();
-    let loading = models
-        .iter()
-        .find(|m| m.parent_model().is_none() && m.status.value == "loading")
-        .or_else(|| models.iter().find(|m| m.status.value == "loading"));
-    let base_models: Vec<_> = models
-        .iter()
-        .filter(|m| m.parent_model().is_none())
-        .collect();
-    let single_reported_base =
-        base_models.len() <= 1 && (base_models.len() == 1 || models.len() <= 1);
-    let single_preview_base = preview.models.iter().filter(|m| m.base.is_none()).count() <= 1;
-    let health_id = health
-        .and_then(|h| h.model.as_deref())
-        .filter(|id| !id.is_empty());
-    let engine_id = snapshot
-        .metrics
-        .as_ref()
-        .and_then(|m| m.engine.model.as_deref())
-        .filter(|id| !id.is_empty());
-    let model_id = loading
-        .map(|m| m.id.as_str())
-        .or(health_id.filter(|_| health.is_some_and(|h| h.loading)))
-        .or(engine_id)
-        .or(health_id)
-        .or(match base_models.as_slice() {
-            [base] => Some(base.id.as_str()),
-            _ => match models {
-                [model] => Some(model.id.as_str()),
-                _ => None,
-            },
-        });
-    let current = models.iter().find(|m| Some(m.id.as_str()) == model_id);
-    let mut matches = preview.models.iter().filter(|m| {
-        model_id.is_some_and(|id| match (&m.alias, &m.base) {
-            (Some(alias), _) => alias == id,
-            (None, Some(_)) => false,
-            (None, None) => m.model == id,
-        })
-    });
-    let kv_format = matches
-        .next()
-        .filter(|_| matches.next().is_none())
-        .and_then(|m| m.quantization.as_deref());
-    // The snapshots come from sequential HTTP calls. A model switch can
-    // straddle the calls, and pipe progress lines carry no model identifier.
-    let health =
-        health.filter(|_| health_id == model_id || (health_id.is_none() && single_reported_base));
-    let progress = logs.progress.as_deref().filter(|_| {
-        single_reported_base && single_preview_base && health.is_none_or(|h| h.loading)
-    });
+    let resolved = status::resolve(
+        snapshot,
+        preview,
+        logs.status.progress.as_deref(),
+        logs.status.ready,
+        pending,
+    );
     home::Context {
-        health,
-        progress,
-        ready: logs.ready,
+        health: resolved.health,
+        progress: resolved.progress,
+        ready: resolved.ready,
         unauthorized: snapshot.unauthorized,
         ascii: display.ascii,
         animate: !display.no_animations,
         crystal_mode: display.crystal_mode,
-        unloading: pending.is_some_and(|p| {
-            p.action == model_api::Action::Unload && Some(p.model_id.as_str()) == model_id
-        }),
-        failed: current.is_some_and(|m| m.status.value == "failed"),
-        asleep: current.is_some_and(|m| m.asleep || m.parked_mib.is_some()),
-        loading: loading.is_some() || health.is_some_and(|h| h.loading),
-        model_id,
-        kv_format,
+        unloading: resolved.unloading,
+        failed: resolved.failed,
+        asleep: resolved.asleep,
+        loading: resolved.loading,
+        model_id: resolved.model_id,
+        kv_format: resolved.kv_format,
     }
 }
 
@@ -805,14 +779,14 @@ fn draw(frame: &mut Frame, preview: &ConfigPreview, view: &mut View, logs: &Logs
     } else {
         screen
     };
-    if view.generation != logs.generation {
-        view.generation = logs.generation;
+    if view.generation != logs.status.generation {
+        view.generation = logs.status.generation;
         view.completed_at = Some(Instant::now());
     }
     let completed = view
         .completed_at
         .is_some_and(|t| t.elapsed() < Duration::from_secs(2))
-        && logs.progress.is_none()
+        && logs.status.progress.is_none()
         && view.status.is_none();
     view.observe_gpu_count();
     let snapshot = &view.snapshot;
@@ -840,7 +814,7 @@ fn draw(frame: &mut Frame, preview: &ConfigPreview, view: &mut View, logs: &Logs
             "Asleep".into()
         } else if completed && snapshot.health.is_none() {
             "Loaded".into()
-        } else if !logs.ready {
+        } else if !logs.status.ready {
             "Starting".into()
         } else if ctx.health.is_none() && snapshot.health.is_some() {
             "Status unavailable".into()

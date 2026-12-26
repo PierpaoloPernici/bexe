@@ -1,6 +1,7 @@
 //! Translate the displayed model's snapshot into a stable Home layout.
 use super::crystal::{Architecture, Phase};
 use super::*;
+use crate::status::{self, PhaseInput};
 use crate::telemetry::{ExpertsMap, Health, Metrics};
 use ratatui::layout::Rect;
 use std::time::{Duration, Instant};
@@ -48,85 +49,22 @@ fn architecture(metrics: &Metrics) -> Architecture {
     }
 }
 
-fn valid_percent(p: f64) -> bool {
-    (0.0..=100.0).contains(&p)
-}
-
-fn log_percent(line: &str) -> Option<f64> {
-    let before = line.split_once('%')?.0.trim_end();
-    let value = before
-        .rsplit(|c: char| !c.is_ascii_digit() && c != '.' && c != '-')
-        .next()?;
-    value.parse().ok().filter(|v| valid_percent(*v))
-}
-
-// Aggregate rates may include other loaded models. Only animate the displayed model.
-fn run_state(metrics: &Metrics) -> Option<&str> {
-    let live = &metrics.live;
-    if live.models.is_empty() {
-        return live.state.as_deref();
-    }
-    let id = metrics.engine.model.as_deref()?;
-    live.models.iter().find(|r| r.model == id)?.state.as_deref()
-}
-
 fn phase(ctx: Context<'_>, metrics: Option<&Metrics>, state: &State) -> Phase {
-    if ctx.failed {
-        return Phase::Error;
-    }
-    if ctx.unauthorized {
-        return Phase::Unavailable;
-    }
-    if ctx.unloading {
-        return Phase::Unloading;
-    }
-    let health = ctx.health;
-    let live = metrics.and_then(run_state);
-    let load = metrics.and_then(|m| m.live.load.as_ref());
-    let confirmed = health.is_some_and(|h| h.loaded && !h.loading);
-    if ctx.loading
-        || health.is_some_and(|h| h.loading)
-        || live == Some("loading")
-        || (!confirmed && (load.is_some() || ctx.progress.is_some() && !state.seen_health))
-    {
-        let percent = health
-            .filter(|h| h.loading)
-            .and_then(|h| h.percent)
-            .filter(|v| valid_percent(*v))
-            .or_else(|| load.and_then(|l| l.percent).filter(|v| valid_percent(*v)))
-            .or_else(|| ctx.progress.and_then(log_percent));
-        return Phase::Loading(percent);
-    }
-    if health.is_some_and(|h| h.status == "starting") {
-        return Phase::Starting;
-    }
-    if ctx.asleep || matches!(live, Some("asleep" | "unloaded")) {
-        return Phase::Empty;
-    }
-    if health.is_none() && metrics.is_none() {
-        return if ctx.ready || state.seen_health {
-            Phase::Unavailable
-        } else {
-            Phase::Starting
-        };
-    }
-    if health.is_some_and(|h| !h.loaded) {
-        return Phase::Empty;
-    }
-    match live {
-        Some("reading") => Phase::Prefill,
-        Some("generating") => Phase::Decode,
-        _ if confirmed
-            && matches!(
-                state.previous,
-                Some(Phase::Starting | Phase::Loading(_) | Phase::Ready | Phase::Empty)
-            ) =>
-        {
-            Phase::Ready
-        }
-        _ if metrics.is_none() => Phase::Unavailable,
-        _ => Phase::Idle,
-    }
+    status::phase(
+        PhaseInput {
+            health: ctx.health,
+            metrics,
+            progress: ctx.progress,
+            ready: ctx.ready,
+            unauthorized: ctx.unauthorized,
+            loading: ctx.loading,
+            unloading: ctx.unloading,
+            asleep: ctx.asleep,
+            failed: ctx.failed,
+        },
+        state.seen_health,
+        state.previous,
+    )
 }
 
 fn routing(map: Option<&ExpertsMap>) -> bool {
@@ -160,7 +98,7 @@ fn heading(
                 && ctx
                     .health
                     .and_then(|h| h.percent)
-                    .filter(|v| valid_percent(*v))
+                    .filter(|v| status::valid_percent(*v))
                     .is_none()
             {
                 title.push_str(&format!("  {p:.0}%"));
@@ -353,9 +291,7 @@ pub(super) fn draw(
         }
         state.model = Some(id.to_owned());
     }
-    let metrics = metrics.filter(|m| {
-        !ctx.unauthorized && !matches!((id, m.engine.model.as_deref()), (Some(a), Some(b)) if !b.is_empty() && a != b)
-    });
+    let metrics = status::active_metrics(metrics, id, ctx.unauthorized);
     let phase = phase(ctx, metrics, state);
     state.previous = Some(phase);
     state.seen_health |= ctx.health.is_some();

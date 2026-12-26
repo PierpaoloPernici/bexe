@@ -1,6 +1,7 @@
 //! Persistent, staggered model matrix. Animation time is independent of HTTP sampling.
 use super::CrystalMode;
 use super::theme;
+pub(super) use crate::status::Phase;
 use crate::telemetry::ExpertsMap;
 use ratatui::{
     Frame,
@@ -9,20 +10,6 @@ use ratatui::{
 };
 use std::time::{Duration, Instant};
 use unicode_width::UnicodeWidthStr;
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) enum Phase {
-    Starting,
-    Loading(Option<f64>),
-    Ready,
-    Idle,
-    Prefill,
-    Decode,
-    Unloading,
-    Empty,
-    Error,
-    Unavailable,
-}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Architecture {

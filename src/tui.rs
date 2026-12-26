@@ -13,7 +13,7 @@ mod theme;
 
 use crate::app::{Picker, PickerAction};
 use crate::config::{BexeConfig, ConfigPreview, DiscoveredConfig};
-use crate::integration::terminal::TerminalReporter;
+use crate::integration::terminal::{TerminalReport, TerminalReporter};
 use crate::validate::ValidationStatus;
 use crossterm::cursor::Show;
 use crossterm::event::{self, Event};
@@ -121,14 +121,28 @@ pub fn run_with_display(
     let mut terminal = Terminal::new(backend)?;
     terminal.clear()?;
     let mut picker = Picker::new(entries);
-    let (validation_tx, validation_rx) = std::sync::mpsc::channel();
+    let (validation_tx, validation_rx) = std::sync::mpsc::channel::<(
+        u64,
+        std::path::PathBuf,
+        crate::validate::FileRevision,
+        ValidationStatus,
+    )>();
     let mut jobs = ValidationJobs::new();
     let mut dirty = true;
+    let mut session_epoch: u64 = 0;
+    reports.write_picker_report_stdout(&TerminalReport::picker_idle());
     loop {
         jobs.prune();
-        while let Ok((path, revision, status)) = validation_rx.try_recv() {
+        while let Ok((epoch, path, revision, status)) = validation_rx.try_recv() {
             dirty = true;
-            picker.complete_validation(path, revision, status);
+            let selected = picker
+                .selected_entry()
+                .map(|entry| entry.path().to_path_buf())
+                == Some(path.clone());
+            let applied = picker.complete_validation(path, revision, status.clone());
+            if applied && epoch == session_epoch && selected {
+                reports.write_picker_report_stdout(&TerminalReport::validation_verdict(&status));
+            }
         }
         if dirty {
             terminal.draw(|frame| {
@@ -139,6 +153,7 @@ pub fn run_with_display(
         }
         if !event::poll(std::time::Duration::from_millis(250))? {
             if shutdown.requested() {
+                reports.write_picker_report_stdout(&TerminalReport::picker_idle());
                 return Ok(());
             }
             continue;
@@ -146,12 +161,14 @@ pub fn run_with_display(
         dirty = true;
         if let Event::Key(key) = event::read()? {
             match picker.handle_key(key) {
-                PickerAction::Continue => {}
+                PickerAction::Continue => publish_picker_selection(&picker, reports),
                 PickerAction::Cancel => {
+                    reports.write_picker_report_stdout(&TerminalReport::picker_idle());
                     terminal.show_cursor()?;
                     return Ok(());
                 }
                 PickerAction::Launch(preview) => {
+                    session_epoch = session_epoch.wrapping_add(1);
                     session::run(
                         &mut terminal,
                         config,
@@ -165,6 +182,7 @@ pub fn run_with_display(
                     if shutdown.requested() {
                         return Ok(());
                     }
+                    reports.write_picker_report_stdout(&TerminalReport::picker_idle());
                 }
                 PickerAction::Edit(path) => {
                     edit_and_validate(
@@ -175,11 +193,24 @@ pub fn run_with_display(
                         path,
                         &mut jobs,
                         &validation_tx,
+                        reports,
+                        session_epoch,
                     );
                 }
             }
         }
     }
+}
+
+fn picker_report(picker: &Picker) -> TerminalReport {
+    match picker.selected_validation() {
+        Some(status) => TerminalReport::validation_verdict(status),
+        None => TerminalReport::picker_idle(),
+    }
+}
+
+fn publish_picker_selection(picker: &Picker, reports: &mut TerminalReporter) {
+    reports.write_picker_report_stdout(&picker_report(picker));
 }
 
 /// Suspends the TUI, runs the system editor for `path`, restores the TUI and
@@ -207,7 +238,9 @@ impl ValidationJobs {
         config: &BexeConfig,
         path: std::path::PathBuf,
         revision: crate::validate::FileRevision,
+        epoch: u64,
         validation_tx: &std::sync::mpsc::Sender<(
+            u64,
             std::path::PathBuf,
             crate::validate::FileRevision,
             ValidationStatus,
@@ -224,7 +257,7 @@ impl ValidationJobs {
                 crate::validate::VALIDATION_TIMEOUT,
                 &cancel_thread,
             );
-            let _ = tx.send((path, revision, status));
+            let _ = tx.send((epoch, path, revision, status));
         });
         self.jobs.push((cancel, handle));
     }
@@ -254,10 +287,13 @@ fn edit_and_validate(
     path: std::path::PathBuf,
     jobs: &mut ValidationJobs,
     validation_tx: &std::sync::mpsc::Sender<(
+        u64,
         std::path::PathBuf,
         crate::validate::FileRevision,
         ValidationStatus,
     )>,
+    reports: &mut TerminalReporter,
+    epoch: u64,
 ) {
     let edited = match session.suspend() {
         Ok(()) => crate::editor::edit_file(&path),
@@ -265,15 +301,20 @@ fn edit_and_validate(
     };
     let resumed = session.resume();
     let _ = terminal.clear();
+    // The external editor may have changed the terminal title even when the
+    // configuration and its cached verdict are unchanged.
+    reports.invalidate_title_cache();
     let status = match edited {
         Ok(status) => status,
         Err(error) => {
             picker.set_message(format!("editor failed: {error}"));
+            reports.write_picker_report_stdout(&TerminalReport::picker_idle());
             return;
         }
     };
     if let Err(error) = resumed {
         picker.set_message(format!("could not restore the terminal: {error}"));
+        reports.write_picker_report_stdout(&TerminalReport::picker_idle());
         return;
     }
     match crate::config::discover(config) {
@@ -288,11 +329,12 @@ fn edit_and_validate(
             // Reuse a definitive verdict for unchanged content; only spawn
             // a background validation when one is actually needed.
             if picker.begin_validation(path.clone(), revision.clone()) {
-                jobs.spawn(config, path, revision, validation_tx);
+                jobs.spawn(config, path, revision, epoch, validation_tx);
             }
         }
         None => picker.mark_validation_unavailable(path),
     }
+    publish_picker_selection(picker, reports);
 }
 
 /// Restores raw mode, the alternate screen and the cursor on every exit path.
@@ -973,5 +1015,141 @@ mod tests {
         ] {
             assert!(text.contains(label), "{text}");
         }
+    }
+
+    fn second_entry() -> DiscoveredConfig {
+        let DiscoveredConfig::Valid(mut entry) = valid_entry() else {
+            unreachable!()
+        };
+        entry.path = PathBuf::from("basalt_config.second.json");
+        DiscoveredConfig::Valid(entry)
+    }
+
+    #[test]
+    fn edited_entry_outside_filter_does_not_report_pending() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let mut picker = Picker::new(vec![valid_entry(), second_entry()]);
+        for code in "/8080".chars().map(KeyCode::Char).chain([KeyCode::Enter]) {
+            picker.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+        }
+        let DiscoveredConfig::Valid(mut entry) = valid_entry() else {
+            unreachable!()
+        };
+        let path = entry.path.clone();
+        entry.port = Some("9000".into());
+        picker.replace_entries(vec![DiscoveredConfig::Valid(entry), second_entry()]);
+        assert!(picker.begin_validation(
+            path,
+            crate::validate::FileRevision {
+                modified: None,
+                len: 1,
+                content_hash: 1
+            }
+        ));
+        assert_eq!(
+            picker.selected_entry().unwrap().path(),
+            second_entry().path()
+        );
+        assert_eq!(picker_report(&picker), TerminalReport::PickerIdle);
+    }
+
+    #[test]
+    fn picker_reports_only_the_selected_current_verdict() {
+        use crate::validate::{FileRevision, ValidationError, ValidationStatus};
+        let path_a = PathBuf::from("basalt_config.test.json");
+        let path_b = PathBuf::from("basalt_config.second.json");
+        let rev = |n| FileRevision {
+            modified: None,
+            len: n,
+            content_hash: n,
+        };
+        let mut picker = Picker::new(vec![valid_entry(), second_entry()]);
+        assert_eq!(picker_report(&picker), TerminalReport::PickerIdle);
+
+        picker.begin_validation(path_a.clone(), rev(1));
+        assert_eq!(picker_report(&picker), TerminalReport::ValidationWorking);
+        assert!(picker.complete_validation(
+            path_a.clone(),
+            rev(1),
+            ValidationStatus::Invalid(vec![ValidationError {
+                path: None,
+                message: "bad".to_owned(),
+            }]),
+        ));
+        assert_eq!(picker_report(&picker), TerminalReport::ValidationInvalid);
+
+        // Selecting another configuration never shows the previous one's verdict.
+        picker.handle_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Down,
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        assert_eq!(picker.selected_entry().unwrap().path(), path_b);
+        assert_eq!(picker_report(&picker), TerminalReport::PickerIdle);
+
+        // A result for an unselected configuration is stored, not published.
+        picker.begin_validation(path_b.clone(), rev(2));
+        picker.handle_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Up,
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        assert_eq!(picker.selected_entry().unwrap().path(), path_a);
+        assert!(picker.complete_validation(path_b.clone(), rev(2), ValidationStatus::Valid));
+        assert_eq!(picker_report(&picker), TerminalReport::ValidationInvalid);
+        picker.handle_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Down,
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        assert_eq!(picker_report(&picker), TerminalReport::ValidationValid);
+
+        // A stale revision is discarded; the current one still reports pending.
+        picker.begin_validation(path_b.clone(), rev(3));
+        assert_eq!(picker_report(&picker), TerminalReport::ValidationWorking);
+        assert!(!picker.complete_validation(
+            path_b.clone(),
+            rev(2),
+            ValidationStatus::Invalid(vec![])
+        ));
+        assert_eq!(picker_report(&picker), TerminalReport::ValidationWorking);
+        assert!(picker.complete_validation(path_b.clone(), rev(3), ValidationStatus::Unavailable));
+        assert_eq!(
+            picker_report(&picker),
+            TerminalReport::ValidationUnavailable
+        );
+    }
+
+    #[test]
+    fn picker_launch_return_and_cancel_leave_picker_idle() {
+        use crate::config::TerminalMode;
+        use crate::integration::terminal::TerminalEnv;
+        let env = TerminalEnv {
+            term_program: Some("rex".to_owned()),
+            stdout_is_terminal: true,
+        };
+        let mut reports = TerminalReporter::new(TerminalMode::Auto, env);
+        let mut out = Vec::new();
+        let now = std::time::Instant::now();
+        reports.write_picker_report(&mut out, &TerminalReport::picker_idle(), now);
+        let start = out.len();
+        reports.begin_session();
+        reports.write_session_report(
+            &mut out,
+            &TerminalReport::starting("serving on http://localhost:8080".to_owned()),
+            now,
+        );
+        reports.write_final_report(&mut out, &TerminalReport::exit(0), now);
+        let final_len = out.len();
+        // Returning to the picker replaces the final outcome with picker idle.
+        reports.write_picker_report(&mut out, &TerminalReport::picker_idle(), now);
+        assert!(out.len() > final_len);
+        assert!(out.len() > start);
+        // Cancelling while idle leaves an idle record and writes no new sequences.
+        let before_cancel = out.len();
+        reports.write_picker_report(&mut out, &TerminalReport::picker_idle(), now);
+        assert_eq!(out.len(), before_cancel);
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains(&crate::integration::terminal::format_status(
+            crate::integration::terminal::ReportStatus::Idle,
+            "Choose a configuration"
+        )));
     }
 }
