@@ -270,8 +270,21 @@ pub fn discover(config: &BexeConfig) -> Result<Vec<DiscoveredConfig>, ConfigErro
         };
         discovered.push(entry);
     }
-    discovered.sort_by(|left, right| left.path().cmp(right.path()));
+    discovered.sort_by_cached_key(|entry| discovery_sort_key(entry.path(), &config.default_config));
     Ok(discovered)
+}
+
+fn discovery_sort_key(path: &Path, default_config: &Path) -> (bool, String, PathBuf) {
+    let is_default = path == default_config
+        || path.file_name().is_some_and(|name| {
+            name.to_string_lossy()
+                .eq_ignore_ascii_case("basalt_config.json")
+        });
+    let stem = path
+        .file_stem()
+        .map(|name| name.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    (!is_default, stem, path.to_path_buf())
 }
 
 fn is_totals_file(path: &Path) -> bool {
@@ -1180,6 +1193,95 @@ terminal = "never"
         let error = read_basalt_config(&file).unwrap_err().to_string();
         assert!(!error.contains("do-not-disclose"));
         assert!(error.contains("API keys cannot be set"));
+    }
+
+    #[test]
+    fn discovery_sorts_default_first_then_stem_case_insensitively() {
+        let temporary = tempdir().unwrap();
+        let root = temporary.path();
+        for name in [
+            "basalt_config.qwen4.json",
+            "basalt_config.muse.prev.json",
+            "basalt_config.Muse.json",
+            "basalt_config.mistral5.512.json",
+            "basalt_config.mistral5.json",
+            "basalt_config.inkling2mini.json",
+            "basalt_config.json",
+        ] {
+            let content = if name == "basalt_config.json" {
+                "{ invalid"
+            } else {
+                r#"{"version":2,"models":[{"model":"m.basalt"}]}"#
+            };
+            write(&root.join(name), content);
+        }
+
+        let config = BexeConfig {
+            config_dir: root.to_path_buf(),
+            ..BexeConfig::default()
+        };
+        let names = |entries: Vec<DiscoveredConfig>| {
+            entries
+                .into_iter()
+                .map(|entry| {
+                    entry
+                        .path()
+                        .file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .into_owned()
+                })
+                .collect::<Vec<_>>()
+        };
+
+        let entries = discover(&config).unwrap();
+        assert!(entries[0].error().is_some());
+        assert_eq!(
+            names(entries),
+            vec![
+                "basalt_config.json",
+                "basalt_config.inkling2mini.json",
+                "basalt_config.mistral5.json",
+                "basalt_config.mistral5.512.json",
+                "basalt_config.Muse.json",
+                "basalt_config.muse.prev.json",
+                "basalt_config.qwen4.json",
+            ]
+        );
+
+        let custom_default = BexeConfig {
+            config_dir: root.to_path_buf(),
+            default_config: root.join("basalt_config.qwen4.json"),
+            ..BexeConfig::default()
+        };
+        let entries = discover(&custom_default).unwrap();
+        assert_eq!(
+            names(entries),
+            vec![
+                "basalt_config.json",
+                "basalt_config.qwen4.json",
+                "basalt_config.inkling2mini.json",
+                "basalt_config.mistral5.json",
+                "basalt_config.mistral5.512.json",
+                "basalt_config.Muse.json",
+                "basalt_config.muse.prev.json",
+            ]
+        );
+
+        // When basalt_config.json is absent, the configured default sorts first.
+        fs::remove_file(root.join("basalt_config.json")).unwrap();
+        let entries = discover(&custom_default).unwrap();
+        assert_eq!(
+            names(entries),
+            vec![
+                "basalt_config.qwen4.json",
+                "basalt_config.inkling2mini.json",
+                "basalt_config.mistral5.json",
+                "basalt_config.mistral5.512.json",
+                "basalt_config.Muse.json",
+                "basalt_config.muse.prev.json",
+            ]
+        );
     }
 
     #[test]

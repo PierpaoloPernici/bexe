@@ -13,6 +13,7 @@
 
 ### Changed
 
+- Configuration discovery (picker and `bexe list`) now lists `basalt_config.json` (or the configured default config) first and sorts the remaining configurations case-insensitively by filename stem.
 - Expanded terminal integration (Rex and Orca): OSC 2 titles now carry the active model and phase (`basalt · Qwen4-35B · Loading 42%`, `basalt · Qwen4-35B · 125 tok/s`), while OSC 7501 reports add loading `progress`, richer states and messages for the picker, validation, startup, loading, prefill, generation, queued requests, unloading, inactivity, sleep and exit. Reports use one shared rule for TUI and plain launches, emit only live rates, preserve the last status on unknown telemetry, keep the final outcome until returning to the picker and remove control characters and enforce protocol limits.
 
 ## v0.2.1
