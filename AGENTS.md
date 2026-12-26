@@ -47,7 +47,12 @@ existing worker threads and blocking Reqwest clients for background HTTP.
   each a clear scope and request concise findings.
 - Add regression tests for confirmed bugs. Update `CHANGELOG.md` under `## Unreleased` in
   the same change or commit for every user-visible change.
-- Keep README and roadmap current. Commit or push only when explicitly requested.
+- Update README, the relevant guides in `docs/` and the roadmap in the same
+  change as the features or fixes they describe.
+- Keep README concise. Put detailed usage, configuration, technical behavior
+  and examples in the appropriate guide under `docs/`.
+- Verify relative links when adding, moving or renaming documentation.
+- Commit or push only when explicitly requested.
 
 ## Behavioral invariants
 
@@ -129,8 +134,8 @@ git diff --check
 
 ## Release checklist
 
-1. Ensure no temporary or untracked handovers remain. Review README and roadmap.
-2. Bump `Cargo.toml`, refresh `Cargo.lock` and pin `BEXE_VERSION=vX.Y.Z` in README.
+1. Ensure no temporary or untracked handovers remain. Review README, `docs/` and roadmap.
+2. Bump `Cargo.toml`, refresh `Cargo.lock` and pin `BEXE_VERSION=vX.Y.Z` in `docs/installation.md`.
 3. Move Unreleased entries to one `## vX.Y.Z` section. Keep a fresh Unreleased heading.
    Open with 1–2 short sentences matching previous releases.
 4. After bumping, regenerate `assets/bexe-preview.gif` with `python3 demo/record.py` per
