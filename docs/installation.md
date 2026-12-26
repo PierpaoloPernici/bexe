@@ -39,19 +39,19 @@ You can also download archives directly from [GitHub Releases](https://github.co
 
 ### Pin a version or custom destination
 
-Pin a specific release with `BEXE_VERSION=v0.2.1` or set a custom destination directory with `BEXE_INSTALL_DIR=...`.
+Pin a specific release with `BEXE_VERSION=v0.2.2` or set a custom destination directory with `BEXE_INSTALL_DIR=...`.
 
 **Linux**
 
 ```sh
-BEXE_VERSION=v0.2.1 BEXE_INSTALL_DIR="$HOME/.local/bin" \
+BEXE_VERSION=v0.2.2 BEXE_INSTALL_DIR="$HOME/.local/bin" \
   sh -c "$(curl -fsSL https://github.com/PierpaoloPernici/bexe/releases/latest/download/install.sh)"
 ```
 
 **Windows (PowerShell)**
 
 ```powershell
-$env:BEXE_VERSION = "v0.2.1"
+$env:BEXE_VERSION = "v0.2.2"
 $env:BEXE_INSTALL_DIR = "$env:LOCALAPPDATA\bexe\bin"
 irm https://github.com/PierpaoloPernici/bexe/releases/latest/download/install.ps1 | iex
 ```

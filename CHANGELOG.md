@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## v0.2.2
+
+Live status in every tab.
+Multi-model reporting for Rex and Orca.
+
 ### Fixed
 
 - Multi-model terminal reports avoid counting anonymous activity twice and omit misleading model names for shared queues or unloaded models.
