@@ -4,15 +4,17 @@
 
 ### Fixed
 
+- Multi-model terminal reports avoid counting anonymous activity twice and omit misleading model names for shared queues or unloaded models.
+- Rex and Orca keep confirmed loading progress when health omits the model ID, avoid stale Ready titles after unloading, and omit conflicting decode rates for the same base model.
 - After editing, the terminal follows the selected configuration even when the edited file leaves the search results.
 - Loading and unloading take priority over stale model failures. Terminal reports omit control-only names and avoid naming a busy model when metrics are missing.
 - Plain launches recognize colored and carriage-return progress lines while preserving raw output. The ready signal clears stale loading progress.
-
 - Rex and Orca now show `basalt · Waiting` without a model name when Basalt has no model loaded.
 - Rex and Orca report `working` when Basalt confirms activity even if metrics are missing or another model has failed.
 
 ### Changed
 
+- Multi-model terminal titles and status reports (Rex and Orca): summaries are now computed from the full snapshot across deduplicated base models (ignoring adapter counter mirroring and replicas), reporting simultaneous operations (`Generating + Loading`, `Prefill + Loading`, `Generating + Unloading`), active/loading/ready counts (`2 models active`, `2 models loading`, `3 models · Ready`), and decode rates only when attributable to a single active base.
 - Configuration discovery (picker and `bexe list`) now lists `basalt_config.json` (or the configured default config) first and sorts the remaining configurations case-insensitively by filename stem.
 - Expanded terminal integration (Rex and Orca): OSC 2 titles now carry the active model and phase (`basalt · Qwen4-35B · Loading 42%`, `basalt · Qwen4-35B · 125 tok/s`), while OSC 7501 reports add loading `progress`, richer states and messages for the picker, validation, startup, loading, prefill, generation, queued requests, unloading, inactivity, sleep and exit. Reports use one shared rule for TUI and plain launches, emit only live rates, preserve the last status on unknown telemetry, keep the final outcome until returning to the picker and remove control characters and enforce protocol limits.
 

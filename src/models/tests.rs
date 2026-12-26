@@ -225,6 +225,7 @@ fn live_fallback_identifies_only_the_current_model() {
         runs: vec![ModelRun {
             model: "b".into(),
             state: Some("reading".into()),
+            tok_s: None,
         }],
         ..Default::default()
     };

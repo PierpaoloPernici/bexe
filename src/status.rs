@@ -142,19 +142,14 @@ pub fn phase(input: PhaseInput<'_>, seen_health: bool, previous: Option<Phase>) 
 #[derive(Default)]
 pub struct PhaseTracker {
     seen_health: bool,
-    previous: Option<Phase>,
 }
 
 impl PhaseTracker {
-    pub fn next(&mut self, input: PhaseInput<'_>) -> Phase {
-        let phase = phase(input, self.seen_health, self.previous);
-        self.previous = Some(phase);
-        self.seen_health |= input.health.is_some();
-        phase
-    }
-
-    pub fn reset(&mut self) {
-        *self = Self::default();
+    /// Record this sample and return whether health was available before it.
+    pub(crate) fn observe_health(&mut self, present: bool) -> bool {
+        let previous = self.seen_health;
+        self.seen_health |= present;
+        previous
     }
 }
 

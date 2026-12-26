@@ -33,14 +33,15 @@ pub struct Model {
     pub meta: Meta,
 }
 
-#[derive(Default, Debug, Clone, Deserialize, PartialEq, Eq)]
+#[derive(Default, Debug, Clone, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct ModelRun {
     pub model: String,
     pub state: Option<String>,
+    pub tok_s: Option<f64>,
 }
 
-#[derive(Default, Debug, Clone, PartialEq, Eq)]
+#[derive(Default, Debug, Clone, PartialEq)]
 pub struct ModelActivity {
     pub engine_model: Option<String>,
     pub state: Option<String>,

@@ -141,19 +141,26 @@ character while searching. Respect `NO_COLOR` for verdict colors.
 - Inside a supported terminal (Rex, Orca), run in the current terminal without
   opening, closing or moving tabs or windows. Emit terminal control sequences
   only when stdout is a terminal and `TERM_PROGRAM` identifies a supported host.
-- Preserve OSC 2 titles (`basalt · <model> · <phase>` or a generic title when the
-  active model is ambiguous; `bexe · <phase>` in the picker) and OSC 7501
-  reports with app ID `log`, Base64 UTF-8 messages and always `state`, `app`
-  and `msg`. Report loading progress from `/health`, `/metrics` or current
-  Basalt loading logs, truncated to whole percentages and removed when the
-  phase changes. Use only live rates, preserve the previous status on unknown
-  or unauthorized telemetry, and limit speed-only updates to once per second.
-  Report working during validation, startup, loading, active or queued
-  requests and unloading; idle in the picker and when Basalt confirms no
-  activity; done on success; idle on intentional interruption (130 or 143);
-  and error on other failures. Keep the final outcome until returning to the
-  picker, ignore late samples, reset caches per session, and remove control
-  characters and bound title and message lengths.
+- Preserve OSC 2 titles (`basalt · <model> · <phase>`, multi-model summaries
+  across deduplicated base models such as `basalt · Generating + Loading`,
+  `basalt · 2 models active`, `basalt · 2 models loading`, and
+  `basalt · 3 models · Ready`, or a generic title when the active model is
+  ambiguous; `bexe · <phase>` in the picker) and OSC 7501 reports with app ID
+  `log`, Base64 UTF-8 messages and always `state`, `app` and `msg`. Summarize
+  terminal reports from the full snapshot before single-model Home filtering,
+  deduplicating adapters and replicas onto base IDs and avoiding double
+  counts. Report loading progress from `/health`, `/metrics` or current
+  Basalt loading logs only for a single unambiguously identified loading base,
+  truncated to whole percentages and removed when the phase changes or
+  multiple models load. Use only live decode rates attributable to a single
+  active base, preserve the previous status on unknown or unauthorized
+  telemetry, and limit speed-only updates to once per second. Report working
+  during validation, startup, loading, active or queued requests and
+  unloading; idle in the picker and when Basalt confirms no activity; done on
+  success; idle on intentional interruption (130 or 143); and error on other
+  failures. Keep the final outcome until returning to the picker, ignore late
+  samples, reset caches per session, and remove control characters and bound
+  title and message lengths.
 - Forward stop requests, reap the child, stop background tasks, restore the
   terminal on every exit path and propagate the server exit status locally.
   Provide plain output for noninteractive direct launches.
