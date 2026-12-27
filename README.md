@@ -110,6 +110,7 @@ See the [terminal integration guide](docs/terminal-integration.md) for protocol 
 | [Dashboard](docs/dashboard.md) | Panels, keyboard shortcuts, plain output and model controls |
 | [Crystallization](docs/crystallization.md) | Matrix lifecycle, placement colors, routing and CLI display flags |
 | [Terminal integration](docs/terminal-integration.md) | Rex and Orca, OSC 2, OSC 7501 and multi-model summaries |
+| [Security](SECURITY.md) | Vulnerability reporting, supported versions and security scope |
 | [Development](docs/development.md) | Build, CI verification, coding agents and release preparation |
 
 ## Development
