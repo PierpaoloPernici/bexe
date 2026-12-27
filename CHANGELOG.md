@@ -5,6 +5,7 @@
 ### Changed
 
 - Updated `ratatui` to 0.30, `tui-big-text` to 0.8 and `crossterm` to 0.29, replacing the vulnerable `lru` 0.12.5 used by `ratatui` 0.29 with patched `lru` 0.18.5.
+- Updated `toml` to 1, `nix` to 0.32 on Unix and `windows-sys` to 0.101 on Windows.
 
 ## v0.2.2
 
