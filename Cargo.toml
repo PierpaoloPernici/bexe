@@ -8,15 +8,15 @@ description = "Terminal launcher and monitor for Basalt configurations"
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }
-crossterm = "0.28"
+crossterm = "0.29"
 glob = "0.3"
-ratatui = "0.29"
+ratatui = "0.30"
 reqwest = { version = "0.13", default-features = false, features = ["blocking", "json"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
 toml = "0.8"
-tui-big-text = "0.7.1"
+tui-big-text = "0.8"
 unicode-width = "0.2"
 
 [dev-dependencies]
