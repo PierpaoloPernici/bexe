@@ -23,6 +23,7 @@ The dashboard reads loading progress and active model status from `/health`, liv
 - **Stats** uses the same 50/50 horizontal split as Decode/Prefill and the GPU panel.
 - **Models** uses the same 50/50 split on wide terminals and switches to a compact vertical layout on narrow ones.
 - Success confirmations expire, while errors stay visible.
+- The header shows a short notice when a newer Bexe release is available (see [configuration](configuration.md#update-check)).
 - Bexe respects `NO_COLOR`.
 
 **Telemetry policy:** Bexe reads runtime hardware data only from Basalt. Missing readings stay unavailable.

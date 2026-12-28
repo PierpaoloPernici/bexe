@@ -2,7 +2,10 @@
 
 ## Unreleased
 
-Default-on release update notifications with zero startup latency.
+## v0.3.0
+
+Never miss a new Bexe release.
+Notices in the picker and dashboard header, with zero startup delay.
 
 ### Added
 
