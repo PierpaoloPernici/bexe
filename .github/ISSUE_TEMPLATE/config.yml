@@ -1,5 +1,1 @@
 blank_issues_enabled: true
-contact_links:
-  - name: Report a security vulnerability privately
-    url: https://github.com/PierpaoloPernici/bexe/security/advisories/new
-    about: Follow SECURITY.md and use a private advisory. Never post vulnerability details publicly.
