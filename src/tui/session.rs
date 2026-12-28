@@ -128,6 +128,7 @@ pub(super) fn run(
     reports: &mut TerminalReporter,
     return_to_picker: bool,
     display: DisplayOptions,
+    update: &mut Option<crate::update_check::UpdateCheck>,
 ) -> io::Result<i32> {
     let logs = Arc::new(Mutex::new(Logs::default()));
     let listener = launcher::effective_listener(preview, forwarded);
@@ -176,6 +177,10 @@ pub(super) fn run(
         }
     };
     let start = Instant::now();
+    // Direct launches get their own background check; picker sessions reuse
+    // the already-running handle. Spawn is gated after the first frame.
+    let mut first_frame = true;
+    let mut update_latest: Option<String> = None;
     let mut monitor = None;
     let (key, mut model_control) = match &listener {
         launcher::Listener::Address { host, port } => {
@@ -293,6 +298,7 @@ pub(super) fn run(
         }
         let now = Instant::now();
         if dirty || redraw.due(&view, &logs.lock().unwrap(), now) {
+            let ascii = view.display.ascii;
             terminal.draw(|frame| {
                 {
                     let logs = logs.lock().unwrap();
@@ -300,12 +306,31 @@ pub(super) fn run(
                     if redraw.progress != logs.status.progress {
                         redraw.progress.clone_from(&logs.status.progress);
                     }
-                    draw(frame, preview, &mut view, &logs);
+                    let notice = update_latest.as_deref().and_then(|latest| {
+                        super::update_notice(Some(latest), frame.area().width, ascii)
+                    });
+                    draw(frame, preview, &mut view, &logs, notice);
                 }
                 theme::adapt(frame);
             })?;
             redraw.last_frame = Some(now);
             dirty = false;
+        }
+        if first_frame {
+            first_frame = false;
+            if update.is_none() {
+                *update = crate::update_check::spawn(config.update_check, display.no_update_check);
+            }
+        }
+        // The shared handle keeps returning the latest known update; only a
+        // change needs a redraw.
+        if let Some(latest) = update
+            .as_mut()
+            .and_then(crate::update_check::UpdateCheck::poll)
+            && update_latest.as_deref() != Some(latest.as_str())
+        {
+            update_latest = Some(latest);
+            dirty = true;
         }
         if !event::poll(redraw.wait(&view, Instant::now()))? {
             continue;
@@ -738,7 +763,13 @@ fn home_context<'a>(
     }
 }
 
-fn draw(frame: &mut Frame, preview: &ConfigPreview, view: &mut View, logs: &Logs) {
+fn draw(
+    frame: &mut Frame,
+    preview: &ConfigPreview,
+    view: &mut View,
+    logs: &Logs,
+    notice: Option<String>,
+) {
     let screen = frame.area();
     let color = std::env::var_os("NO_COLOR").is_none_or(|v| v.is_empty());
     let bold = Style::default().add_modifier(Modifier::BOLD);
@@ -876,7 +907,10 @@ fn draw(frame: &mut Frame, preview: &ConfigPreview, view: &mut View, logs: &Logs
         Constraint::Min(0),
     ])
     .areas(area);
-    frame.render_widget(branded(title, title_area.width, accent, muted), title_area);
+    frame.render_widget(
+        branded(title, title_area.width, accent, muted, notice.as_deref()),
+        title_area,
+    );
     speeds::draw(frame, speed_area, snapshot.metrics.as_ref(), accent, muted);
     let mut header = vec![];
     if let Some(m) = &snapshot.metrics {
@@ -1582,7 +1616,8 @@ mod tests {
             (Panel::Models, "Tab Home", "Shift+Tab Hardware"),
         ] {
             view.panel = panel;
-            t.draw(|f| draw(f, &preview, &mut view, &logs)).unwrap();
+            t.draw(|f| draw(f, &preview, &mut view, &logs, None))
+                .unwrap();
             let text: String = t
                 .backend()
                 .buffer()
@@ -1789,7 +1824,7 @@ mod tests {
         logs.push("example log".into());
         let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
         terminal
-            .draw(|frame| draw(frame, &preview, &mut view, &logs))
+            .draw(|frame| draw(frame, &preview, &mut view, &logs, None))
             .unwrap();
         let text = terminal
             .backend()
@@ -1821,7 +1856,7 @@ mod tests {
         let mut narrow = Terminal::new(ratatui::backend::TestBackend::new(40, 12)).unwrap();
         view.panel = Panel::Models;
         narrow
-            .draw(|frame| draw(frame, &preview, &mut view, &logs))
+            .draw(|frame| draw(frame, &preview, &mut view, &logs, None))
             .unwrap();
     }
 
@@ -1848,7 +1883,7 @@ mod tests {
         logs: &Logs,
     ) -> Vec<String> {
         terminal
-            .draw(|frame| draw(frame, preview, view, logs))
+            .draw(|frame| draw(frame, preview, view, logs, None))
             .unwrap();
         let buffer = terminal.backend().buffer();
         let width = buffer.area.width;
@@ -2121,7 +2156,8 @@ mod tests {
         logs.push("example log".into());
         for panel in [Panel::Logs, Panel::Stats] {
             assert!(view.panel == panel);
-            t.draw(|f| draw(f, &preview, &mut view, &logs)).unwrap();
+            t.draw(|f| draw(f, &preview, &mut view, &logs, None))
+                .unwrap();
             let text = t
                 .backend()
                 .buffer()
@@ -2273,7 +2309,8 @@ mod tests {
         };
         for (offset, expected) in [(100, "record-00"), (0, "record-29")] {
             view.offset = offset;
-            t.draw(|f| draw(f, &preview, &mut view, &logs)).unwrap();
+            t.draw(|f| draw(f, &preview, &mut view, &logs, None))
+                .unwrap();
             let text = t
                 .backend()
                 .buffer()

@@ -67,6 +67,15 @@ pub enum TerminalMode {
     Never,
 }
 
+/// Background release update check mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum UpdateCheckMode {
+    #[default]
+    Auto,
+    Off,
+}
+
 /// Local launcher settings. Paths are resolved when the TOML file is loaded.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -81,6 +90,8 @@ pub struct BexeConfig {
     /// Terminal status reporting mode. Accepts the legacy `rex` key.
     #[serde(alias = "rex")]
     pub terminal: TerminalMode,
+    /// Background release update check mode (`auto` or `off`).
+    pub update_check: UpdateCheckMode,
 }
 
 impl Default for BexeConfig {
@@ -98,6 +109,7 @@ impl Default for BexeConfig {
             api_key_file: PathBuf::from(".api-key"),
             python: None,
             terminal: TerminalMode::Auto,
+            update_check: UpdateCheckMode::Auto,
         }
     }
 }
@@ -811,6 +823,29 @@ terminal = "never"
         let file = temporary.path().join("bexe.toml");
         write(&file, "unknown_setting = true\n");
         assert!(BexeConfig::load(file).is_err());
+    }
+
+    #[test]
+    fn update_check_mode_defaults_to_auto_and_parses_off() {
+        let temporary = tempdir().unwrap();
+        let file = temporary.path().join("bexe.toml");
+        // Omitted key keeps the default.
+        write(&file, "terminal = \"auto\"\n");
+        let config = BexeConfig::load(&file).unwrap();
+        assert_eq!(config.update_check, UpdateCheckMode::Auto);
+
+        // Explicit values parse, and the key is known to deny_unknown_fields.
+        write(&file, "update_check = \"off\"\n");
+        let config = BexeConfig::load(&file).unwrap();
+        assert_eq!(config.update_check, UpdateCheckMode::Off);
+        write(&file, "update_check = \"auto\"\n");
+        let config = BexeConfig::load(&file).unwrap();
+        assert_eq!(config.update_check, UpdateCheckMode::Auto);
+
+        // Unknown values still fail.
+        write(&file, "update_check = \"maybe\"\n");
+        assert!(BexeConfig::load(&file).is_err());
+        assert_eq!(BexeConfig::default().update_check, UpdateCheckMode::Auto);
     }
 
     #[test]

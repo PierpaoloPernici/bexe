@@ -465,19 +465,19 @@ impl Controller {
         load_timeout: Duration,
         command_timeout: Duration,
     ) -> Self {
-        let setup: Result<(Client, String), String> = (|| {
-            let url = api_url(host, port).ok_or_else(|| "invalid API address".to_owned())?;
-            let client = Client::builder()
-                .no_proxy()
-                .redirect(reqwest::redirect::Policy::none())
-                .build()
-                .map_err(|error| error.to_string())?;
-            Ok((client, url))
-        })();
         let (commands, command_rx) = mpsc::sync_channel(1);
         let (result_tx, results) = mpsc::channel();
         let (stop, shutdown) = mpsc::channel();
+        let url = api_url(host, port);
+        // The client is built inside the worker thread so no synchronous
+        // construction ever runs on the calling (TUI) thread.
         let worker = thread::spawn(move || {
+            let setup: Result<(Client, String), String> = (|| {
+                let url = url.ok_or_else(|| "invalid API address".to_owned())?;
+                let client =
+                    crate::update_check::local_client().map_err(|error| error.to_string())?;
+                Ok((client, url))
+            })();
             loop {
                 if shutdown.try_recv().is_ok() {
                     break;

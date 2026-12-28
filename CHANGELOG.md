@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+Default-on release update notifications with zero startup latency.
+
+### Added
+
+- Background update check at startup in the picker and dashboard headers: at most one minimal, non-identifying HTTPS request per 24 hours against the GitHub latest-release redirect, with positive and negative caching and silent failures. Background fetching creates and validates the cache directory on demand (rejecting linked, non-regular or oversized entries as well as symlinked directories, while honoring configured ancestor paths), persists a reservation before each request and serializes concurrent launches on one stable, nonblocking OS file lock (`update-check.lock`) released automatically when the holding process exits; it is skipped without a usable cache directory. Disable with `update_check = "off"`, `BEXE_NO_UPDATE_CHECK=1`, `--no-update-check` or a `--no-default-features` build (the `update-check` Cargo feature is on by default).
+- `bexe check-update [--json]`: config-free manual release check that bypasses the background cache and rate limit and refreshes it; exits 0 for up-to-date and update-available alike, 1 only on check errors.
+- System proxy support for the update client only; local Basalt clients keep bypassing proxies and never probe the OS certificate store.
+
 ## v0.2.3
 
 Patched dependencies and private vulnerability reporting.

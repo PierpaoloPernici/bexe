@@ -88,7 +88,7 @@ fn server(reply: String, delay: Duration) -> (u16, Receiver<String>, thread::Joi
 }
 
 fn client() -> Client {
-    Client::builder().no_proxy().build().unwrap()
+    crate::update_check::local_client().unwrap()
 }
 
 fn command(action: Action) -> Command {

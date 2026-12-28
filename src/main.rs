@@ -57,6 +57,10 @@ struct Cli {
     #[arg(long, global = true, value_enum, default_value_t = CliCrystalMode::Auto)]
     crystal_mode: CliCrystalMode,
 
+    /// Disable the background release update check.
+    #[arg(long, global = true)]
+    no_update_check: bool,
+
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -73,6 +77,12 @@ enum Command {
         /// Extra arguments forwarded unchanged to `basalt serve`.
         #[arg(last = true)]
         forwarded: Vec<OsString>,
+    },
+    /// Check for a newer Bexe release.
+    CheckUpdate {
+        /// Emit the result as JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// Create a bexe.toml configuration file.
     Init {
@@ -104,8 +114,10 @@ fn run(cli: Cli) -> Result<ExitCode, Box<dyn Error>> {
         ascii: cli.ascii,
         no_animations: cli.no_animations,
         crystal_mode: cli.crystal_mode.into(),
+        no_update_check: cli.no_update_check,
     };
     match cli.command {
+        Some(Command::CheckUpdate { json }) => check_update(json),
         Some(Command::List) => {
             list(cli.config)?;
             Ok(ExitCode::SUCCESS)
@@ -157,6 +169,30 @@ fn run_direct(
         launcher::run_plain(&config, &preview, &forwarded, &shutdown, &mut reports)?
     };
     Ok(platform::to_process_exit_code(code))
+}
+
+/// Manual release check: config-free, bypasses the cache read, exits 0 for
+/// both up-to-date and update-available and 1 only on check/parse errors.
+fn check_update(json: bool) -> Result<ExitCode, Box<dyn Error>> {
+    match bexe::update_check::check_now() {
+        Ok(report) => {
+            if json {
+                println!("{}", serde_json::to_string(&report)?);
+            } else if report.update_available {
+                println!("Update available: {} -> {}", report.current, report.latest);
+            } else {
+                println!(
+                    "Bexe {} is up to date (latest {}).",
+                    report.current, report.latest
+                );
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Err(error) => {
+            eprintln!("bexe: {error}");
+            Ok(ExitCode::FAILURE)
+        }
+    }
 }
 
 fn list(config_path: Option<PathBuf>) -> Result<(), ConfigError> {
@@ -288,7 +324,10 @@ api_key_file = \".api-key\"\n\
 # Basalt selects its own Python environment unless overridden.\n\
 # python = \"python3\"\n\
 # Terminal status reporting (Rex and Orca): auto, always or never.\n\
-terminal = \"auto\"\n"
+terminal = \"auto\"\n\
+# Background release update check: auto or off. BEXE_NO_UPDATE_CHECK=1 and\n\
+# --no-update-check also disable it.\n\
+# update_check = \"auto\"\n"
     );
 
     if let Some(parent) = target.parent()
@@ -798,6 +837,31 @@ mod tests {
         assert_eq!(loaded.basalt_root, basalt_root);
         let prompt = String::from_utf8(output).unwrap();
         assert!(prompt.contains("Path to Basalt root ["));
+    }
+
+    #[test]
+    fn no_update_check_flag_respects_the_forwarding_boundary() {
+        let picker = Cli::try_parse_from(["bexe", "--no-update-check"]).unwrap();
+        assert!(picker.no_update_check);
+        // After `--`, the flag is forwarded to Basalt and never disables the
+        // Bexe update check.
+        let direct =
+            Cli::try_parse_from(["bexe", "run", "model.json", "--", "--no-update-check"]).unwrap();
+        assert!(!direct.no_update_check);
+        let Some(Command::Run { forwarded, .. }) = direct.command else {
+            panic!("expected run");
+        };
+        assert_eq!(forwarded, [OsString::from("--no-update-check")]);
+        let check = Cli::try_parse_from(["bexe", "check-update", "--json"]).unwrap();
+        assert!(matches!(
+            check.command,
+            Some(Command::CheckUpdate { json: true })
+        ));
+        let check = Cli::try_parse_from(["bexe", "check-update"]).unwrap();
+        assert!(matches!(
+            check.command,
+            Some(Command::CheckUpdate { json: false })
+        ));
     }
 
     #[test]

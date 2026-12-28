@@ -30,6 +30,7 @@ See [bexe.example.toml](../bexe.example.toml) for a starting template.
 | `api_key_file` | Path passed to `--api-key-file` and read for authenticated telemetry and model-control requests only when it holds a key; omitted when missing or empty, so Basalt runs without authentication |
 | `python` | Optional override passed as `--python` to Basalt |
 | `terminal` | Terminal status reporting mode: `auto` (default), `always`, or `never`. The legacy key `rex` is still accepted |
+| `update_check` | Background release update check: `auto` (default) or `off` |
 
 ## Discovery rules
 
@@ -38,6 +39,16 @@ See [bexe.example.toml](../bexe.example.toml) for a starting template.
 - `basalt_config.json` (case-insensitive) and the configured `default_config` are listed first; the remaining configurations are sorted case-insensitively by filename stem.
 - The reader accepts UTF-8 BOMs and `//` line comments outside strings.
 - Malformed files remain visible and editable in the picker without stopping discovery. Full engine validation is left to Basalt.
+
+## Update check
+
+Bexe checks GitHub for a newer Bexe release at startup and shows a short notice in the picker and dashboard header when one is available.
+
+- **Background request surface:** background checks make at most one HTTPS `GET` to `https://github.com/PierpaoloPernici/bexe/releases/latest` per 24 hours (positive *and* negative results are cached in `$XDG_CACHE_HOME/bexe/update-check.toml`, falling back to `~/.cache/bexe/update-check.toml`, or `%LOCALAPPDATA%\bexe\update-check.toml` on Windows). This 24-hour limit and the cache apply to background checks only; manual `bexe check-update` bypasses the cache read and refreshes it. A failed background check's server `Retry-After` (delta-seconds only; HTTP-date values are ignored) can extend the negative cache up to 7 days. The request carries no identifiers, cookies or API keys, uses the `bexe` user agent and never follows redirects or installs anything. Failures are silent.
+- **Cache and locking (background only):** the app cache directory and its entries are validated before any cache read, lock or write: symlinked directories, linked or oversized cache entries and other unusable entries are rejected (never followed, replaced or fetched over), and background fetching is skipped without a usable absolute cache directory (nothing can be reserved, so nothing is requested). Ancestor components of the cache path are honored as configured, so legitimate symlinked home or cache locations keep working. Within one cache directory only one background check runs at a time: the winner reserves a negative entry before fetching — so even an interrupted check suppresses requests for the rest of the window — and others skip while the stable `update-check.lock` file holds a nonblocking exclusive OS lock, which is released automatically when the holding process exits.
+- **Disabling (disable wins):** any of `update_check = "off"` in `bexe.toml`, `BEXE_NO_UPDATE_CHECK=1` in the environment, or the global `--no-update-check` flag disables the background check. A `--no-default-features` build compiles the check out entirely (TLS-free). `bexe check-update` works under every opt-out: it is config-free, bypasses the cache read and refreshes the cache; in a `--no-default-features` build it reports that the check is not compiled in and exits 1.
+- **Proxies:** the update client honors the system proxy (`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY` in the exact uppercase/lowercase spellings, plus the Windows WinINET registry settings). Local Basalt clients always bypass proxies. PAC/WPAD auto-configuration, Linux desktop proxy settings and NTLM/Negotiate proxy auth are not supported: in those environments the check fails silently and caches the failure for 24 hours.
+- **Manual check:** `bexe check-update [--json]` prints the current and latest version (the up-to-date message includes both). Exit code is 0 for both up-to-date and update-available; 1 only when the check itself fails.
 
 ## Authentication and security
 

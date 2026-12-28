@@ -1,7 +1,7 @@
 use std::{
     ffi::OsStr,
     io,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Child, Command, ExitCode, ExitStatus},
 };
 
@@ -217,6 +217,60 @@ pub fn user_config_path_with(
     user_config_path_for(cfg!(windows), xdg, home, appdata)
 }
 
+/// An environment value is only usable as a cache root when it is a
+/// non-empty absolute path: a relative value would silently depend on the
+/// working directory, which the launcher does not control. Windows
+/// drive-letter paths count as absolute on any host so the Windows branch
+/// stays testable from Unix.
+fn absolute_cache_root(value: Option<&OsStr>) -> Option<&Path> {
+    let path = Path::new(value?);
+    let drive_qualified = matches!(
+        path.as_os_str().as_encoded_bytes(),
+        [drive, b':', sep, ..] if drive.is_ascii_alphabetic() && matches!(sep, b'\\' | b'/')
+    );
+    (path.is_absolute() || drive_qualified).then_some(path)
+}
+
+fn user_cache_dir_for(
+    windows: bool,
+    xdg_cache: Option<&OsStr>,
+    home: Option<&OsStr>,
+    local_appdata: Option<&OsStr>,
+) -> Option<PathBuf> {
+    if windows {
+        absolute_cache_root(local_appdata).map(|dir| dir.join("bexe"))
+    } else if let Some(dir) = absolute_cache_root(xdg_cache) {
+        Some(dir.join("bexe"))
+    } else {
+        absolute_cache_root(home).map(|dir| dir.join(".cache").join("bexe"))
+    }
+}
+
+/// Resolves the user cache directory from explicit environment values.
+/// Windows uses `LOCALAPPDATA` (never roaming `APPDATA`).
+pub fn user_cache_dir_with(
+    xdg_cache: Option<&OsStr>,
+    home: Option<&OsStr>,
+    local_appdata: Option<&OsStr>,
+) -> Option<PathBuf> {
+    user_cache_dir_for(cfg!(windows), xdg_cache, home, local_appdata)
+}
+
+/// Returns the platform-appropriate per-user cache directory, if available.
+pub fn user_cache_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        let local = std::env::var_os("LOCALAPPDATA");
+        user_cache_dir_with(None, None, local.as_deref())
+    }
+    #[cfg(not(windows))]
+    {
+        let xdg = std::env::var_os("XDG_CACHE_HOME");
+        let home = std::env::var_os("HOME");
+        user_cache_dir_with(xdg.as_deref(), home.as_deref(), None)
+    }
+}
+
 /// Returns the platform-appropriate per-user `bexe.toml` path, if available.
 pub fn user_config_path() -> Option<PathBuf> {
     #[cfg(windows)]
@@ -303,6 +357,56 @@ mod tests {
     }
 
     #[test]
+    fn user_cache_dir_unix_precedence_and_fallbacks() {
+        // Drive-qualified fixtures stay absolute on any host, so these
+        // simulated Unix cases pass on Windows too.
+        assert_eq!(
+            user_cache_dir_for(
+                false,
+                Some(OsStr::new("C:\\xdg-cache")),
+                Some(OsStr::new("C:\\home\\alice")),
+                Some(OsStr::new("C:\\LocalAppData")),
+            ),
+            Some(PathBuf::from("C:\\xdg-cache").join("bexe"))
+        );
+        assert_eq!(
+            user_cache_dir_for(false, None, Some(OsStr::new("C:\\home\\alice")), None),
+            Some(PathBuf::from("C:\\home\\alice").join(".cache").join("bexe"))
+        );
+        assert_eq!(
+            user_cache_dir_for(
+                false,
+                Some(OsStr::new("")),
+                Some(OsStr::new("C:\\home\\alice")),
+                None,
+            ),
+            Some(PathBuf::from("C:\\home\\alice").join(".cache").join("bexe"))
+        );
+        assert_eq!(user_cache_dir_for(false, None, None, None), None);
+    }
+
+    #[test]
+    fn user_cache_dir_windows_uses_local_appdata_only() {
+        assert_eq!(
+            user_cache_dir_for(
+                true,
+                Some(OsStr::new("C:\\xdg-cache")),
+                Some(OsStr::new("C:\\home\\alice")),
+                Some(OsStr::new("C:\\Users\\Alice\\AppData\\Local")),
+            ),
+            Some(PathBuf::from("C:\\Users\\Alice\\AppData\\Local").join("bexe"))
+        );
+        assert_eq!(
+            user_cache_dir_for(true, None, Some(OsStr::new("C:\\home\\alice")), None),
+            None
+        );
+        assert_eq!(
+            user_cache_dir_for(true, None, None, Some(OsStr::new(""))),
+            None
+        );
+    }
+
+    #[test]
     fn user_config_path_with_matches_current_platform() {
         #[cfg(not(windows))]
         {
@@ -333,5 +437,44 @@ mod tests {
             );
             assert_eq!(user_config_path_with(None, None, None), None);
         }
+    }
+
+    #[test]
+    fn user_cache_dir_rejects_relative_roots_with_fallbacks() {
+        // A relative XDG_CACHE_HOME is unusable: fall back to an absolute
+        // HOME when present.
+        assert_eq!(
+            user_cache_dir_for(
+                false,
+                Some(OsStr::new("relative-cache")),
+                Some(OsStr::new("C:\\home\\alice")),
+                None,
+            ),
+            Some(PathBuf::from("C:\\home\\alice").join(".cache").join("bexe"))
+        );
+        // Without a usable fallback the whole cache root is unavailable.
+        assert_eq!(
+            user_cache_dir_for(false, Some(OsStr::new("relative-cache")), None, None),
+            None
+        );
+        assert_eq!(
+            user_cache_dir_for(
+                false,
+                Some(OsStr::new("relative-cache")),
+                Some(OsStr::new("relhome")),
+                None
+            ),
+            None
+        );
+        // A relative HOME alone is rejected as well.
+        assert_eq!(
+            user_cache_dir_for(false, None, Some(OsStr::new("relhome")), None),
+            None
+        );
+        // Windows: only an absolute LOCALAPPDATA is accepted.
+        assert_eq!(
+            user_cache_dir_for(true, None, None, Some(OsStr::new("relative-appdata"))),
+            None
+        );
     }
 }
