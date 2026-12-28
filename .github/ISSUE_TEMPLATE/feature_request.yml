@@ -1,0 +1,32 @@
+name: Feature or change request
+description: Suggest a new capability or improvement to Bexe.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This issue is public. [Report vulnerabilities privately](https://github.com/PierpaoloPernici/bexe/security/advisories/new).
+        Omit secrets, private configurations and identifying details. Use made-up examples.
+        Feel free to attach screenshots if they help explain the idea; redact private information first.
+  - type: textarea
+    id: need
+    attributes:
+      label: What would you like to do?
+      description: Describe your Bexe workflow and what gets in the way.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Suggested behavior
+      description: If you have an idea, describe how it would work in the terminal or on the command line.
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Platform
+      description: Select the platform this request is mainly for, if relevant.
+      options:
+        - All platforms
+        - Linux x86_64
+        - Linux ARM64
+        - Windows x86_64
+        - Other / unknown

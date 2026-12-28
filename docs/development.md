@@ -17,6 +17,10 @@ git diff --check
 
 Where available, also verify against the real Basalt validator using temporary configurations and test supported terminals (Rex, Orca). Distinguish simulated checks from live checks when reporting results.
 
+## Issues and pull requests
+
+Use the GitHub issue forms for [bug reports](https://github.com/PierpaoloPernici/bexe/issues/new?template=bug_report.yml) and [feature or change requests](https://github.com/PierpaoloPernici/bexe/issues/new?template=feature_request.yml), and fill in [the pull request template](../.github/pull_request_template.md). Include the Bexe platform/version and Basalt version or commit when relevant, and attach screenshots if they help; keep secrets, private configurations, personal paths and identifying details out of text, logs and attachments. Report vulnerabilities privately as described in [SECURITY.md](../SECURITY.md), not in a public issue or pull request.
+
 ## Coding agents
 
 Read [AGENTS.md](../AGENTS.md) before changing Bexe. It documents project boundaries, the hardware and telemetry policy, architecture, behavioral invariants, verification requirements and the release checklist.

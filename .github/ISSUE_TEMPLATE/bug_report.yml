@@ -1,0 +1,48 @@
+name: Bug report
+description: Report unexpected behavior in Bexe.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This issue is public. [Report vulnerabilities privately](https://github.com/PierpaoloPernici/bexe/security/advisories/new).
+        Omit secrets, private configurations and identifying details. Redact any excerpts or screenshots.
+        Feel free to attach screenshots if they help explain the problem; redact private information first.
+  - type: textarea
+    id: behavior
+    attributes:
+      label: What happened?
+      description: Describe what Bexe did and what you expected.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: If known, list the actions that trigger the problem. Use made-up examples.
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Platform
+      description: Select the platform where you saw the problem.
+      options:
+        - Linux x86_64
+        - Linux ARM64
+        - Windows x86_64
+        - Other / unknown
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Bexe version
+      description: Output of `bexe --version`, if known.
+  - type: input
+    id: basalt_version
+    attributes:
+      label: Basalt version / commit
+      description: If known, paste the output of `basalt --version` (for example `v0.11.0 (30161e4482)`).
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: Mention the terminal or plain output if relevant.
