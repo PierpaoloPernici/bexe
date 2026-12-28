@@ -101,7 +101,7 @@ See the [terminal integration guide](docs/terminal-integration.md) for protocol 
 | `bexe --config <path> ...` | Select an explicit `bexe.toml` file (global option) |
 | `bexe --no-update-check ...` | Skip the background release update check (global option) |
 
-Bexe checks GitHub for a newer release in the background at most once per 24 hours and shows the notice in the header. Background fetching requires a writable cache directory and is skipped without one; the manual `bexe check-update` always attempts its check. Failures are silent; disable with `update_check = "off"`, `BEXE_NO_UPDATE_CHECK=1` or `--no-update-check`. See the [configuration guide](docs/configuration.md#update-check).
+Bexe checks GitHub for a newer release in the background and shows the notice in the header, caching results on a best-effort basis (24 hours, extended up to 7 days by `Retry-After`); if the cache cannot be used, later launches may check again. The manual `bexe check-update` always attempts its check. Failures are silent; disable with `update_check = "off"`, `BEXE_NO_UPDATE_CHECK=1` or `--no-update-check`. See the [configuration guide](docs/configuration.md#update-check).
 
 **Essential shortcuts:** Picker — `↑`/`↓` select, `e` edit & validate, `/` search, `Enter` launch, `q` quit. Dashboard — `Tab`/`1`–`5` switch tabs, `M` Models, `L` Logs, `Enter`/`U`/`S` model actions, `Ctrl+C` stop (twice to force).
 

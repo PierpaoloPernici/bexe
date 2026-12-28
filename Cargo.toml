@@ -36,11 +36,11 @@ webpki-root-certs = { version = "1", optional = true }
 tempfile = "3"
 
 [target.'cfg(unix)'.dependencies]
-nix = { version = "0.32", features = ["signal", "fs", "user"] }
+nix = { version = "0.32", features = ["signal", "fs"] }
 signal-hook = "0.3"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_IO", "Win32_System_JobObjects", "Win32_System_Threading"] }
+windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Console", "Win32_System_JobObjects", "Win32_System_Threading"] }
 
 [profile.release]
 lto = true
