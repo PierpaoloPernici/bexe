@@ -219,16 +219,10 @@ pub fn user_config_path_with(
 
 /// An environment value is only usable as a cache root when it is a
 /// non-empty absolute path: a relative value would silently depend on the
-/// working directory, which the launcher does not control. Windows
-/// drive-letter paths count as absolute on any host so the Windows branch
-/// stays testable from Unix.
+/// working directory, which the launcher does not control.
 fn absolute_cache_root(value: Option<&OsStr>) -> Option<&Path> {
     let path = Path::new(value?);
-    let drive_qualified = matches!(
-        path.as_os_str().as_encoded_bytes(),
-        [drive, b':', sep, ..] if drive.is_ascii_alphabetic() && matches!(sep, b'\\' | b'/')
-    );
-    (path.is_absolute() || drive_qualified).then_some(path)
+    path.is_absolute().then_some(path)
 }
 
 fn user_cache_dir_for(
@@ -289,6 +283,19 @@ pub fn user_config_path() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    const TEST_XDG_CACHE: &str = r"C:\xdg-cache";
+    #[cfg(not(windows))]
+    const TEST_XDG_CACHE: &str = "/xdg-cache";
+    #[cfg(windows)]
+    const TEST_HOME: &str = r"C:\home\alice";
+    #[cfg(not(windows))]
+    const TEST_HOME: &str = "/home/alice";
+    #[cfg(windows)]
+    const TEST_LOCAL_APPDATA: &str = r"C:\Users\Alice\AppData\Local";
+    #[cfg(not(windows))]
+    const TEST_LOCAL_APPDATA: &str = "/Users/Alice/AppData/Local";
 
     #[test]
     fn user_config_path_unix_precedence_and_fallbacks() {
@@ -358,29 +365,27 @@ mod tests {
 
     #[test]
     fn user_cache_dir_unix_precedence_and_fallbacks() {
-        // Drive-qualified fixtures stay absolute on any host, so these
-        // simulated Unix cases pass on Windows too.
         assert_eq!(
             user_cache_dir_for(
                 false,
-                Some(OsStr::new("C:\\xdg-cache")),
-                Some(OsStr::new("C:\\home\\alice")),
-                Some(OsStr::new("C:\\LocalAppData")),
+                Some(OsStr::new(TEST_XDG_CACHE)),
+                Some(OsStr::new(TEST_HOME)),
+                Some(OsStr::new(TEST_LOCAL_APPDATA)),
             ),
-            Some(PathBuf::from("C:\\xdg-cache").join("bexe"))
+            Some(PathBuf::from(TEST_XDG_CACHE).join("bexe"))
         );
         assert_eq!(
-            user_cache_dir_for(false, None, Some(OsStr::new("C:\\home\\alice")), None),
-            Some(PathBuf::from("C:\\home\\alice").join(".cache").join("bexe"))
+            user_cache_dir_for(false, None, Some(OsStr::new(TEST_HOME)), None),
+            Some(PathBuf::from(TEST_HOME).join(".cache").join("bexe"))
         );
         assert_eq!(
             user_cache_dir_for(
                 false,
                 Some(OsStr::new("")),
-                Some(OsStr::new("C:\\home\\alice")),
+                Some(OsStr::new(TEST_HOME)),
                 None,
             ),
-            Some(PathBuf::from("C:\\home\\alice").join(".cache").join("bexe"))
+            Some(PathBuf::from(TEST_HOME).join(".cache").join("bexe"))
         );
         assert_eq!(user_cache_dir_for(false, None, None, None), None);
     }
@@ -390,14 +395,14 @@ mod tests {
         assert_eq!(
             user_cache_dir_for(
                 true,
-                Some(OsStr::new("C:\\xdg-cache")),
-                Some(OsStr::new("C:\\home\\alice")),
-                Some(OsStr::new("C:\\Users\\Alice\\AppData\\Local")),
+                Some(OsStr::new(TEST_XDG_CACHE)),
+                Some(OsStr::new(TEST_HOME)),
+                Some(OsStr::new(TEST_LOCAL_APPDATA)),
             ),
-            Some(PathBuf::from("C:\\Users\\Alice\\AppData\\Local").join("bexe"))
+            Some(PathBuf::from(TEST_LOCAL_APPDATA).join("bexe"))
         );
         assert_eq!(
-            user_cache_dir_for(true, None, Some(OsStr::new("C:\\home\\alice")), None),
+            user_cache_dir_for(true, None, Some(OsStr::new(TEST_HOME)), None),
             None
         );
         assert_eq!(
@@ -447,10 +452,10 @@ mod tests {
             user_cache_dir_for(
                 false,
                 Some(OsStr::new("relative-cache")),
-                Some(OsStr::new("C:\\home\\alice")),
+                Some(OsStr::new(TEST_HOME)),
                 None,
             ),
-            Some(PathBuf::from("C:\\home\\alice").join(".cache").join("bexe"))
+            Some(PathBuf::from(TEST_HOME).join(".cache").join("bexe"))
         );
         // Without a usable fallback the whole cache root is unavailable.
         assert_eq!(

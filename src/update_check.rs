@@ -1,7 +1,7 @@
 //! Release update notifications.
 //!
 //! A default-on check against `https://github.com/PierpaoloPernici/bexe/releases/latest`
-//! with a 24h positive-and-negative cache. The request carries no identifiers
+//! with a best-effort 24h positive-and-negative cache. The request carries no identifiers
 //! or secrets, failures are silent, and every background filesystem and
 //! network operation happens inside a detached worker thread so startup never
 //! waits and stdout/OSC output stays untouched.
@@ -33,14 +33,6 @@ const CACHE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 /// exactly one place so readers and writers can never disagree.
 #[cfg(feature = "update-check")]
 const CACHE_FILE_NAME: &str = "update-check.toml";
-
-/// Stable cross-process lock file inside the cache directory. The file
-/// itself is never removed: workers take a nonblocking exclusive OS file
-/// lock (flock on Unix, `LockFileEx` on Windows) on it for the whole
-/// check, so the lock is released automatically when a holding process
-/// exits, however it exits.
-#[cfg(feature = "update-check")]
-const LOCK_FILE_NAME: &str = "update-check.lock";
 
 /// Version of the on-disk cache format.
 #[cfg(feature = "update-check")]
@@ -98,13 +90,13 @@ pub fn local_client() -> reqwest::Result<reqwest::blocking::Client> {
 /// Background update-check handle. Poll [`UpdateCheck::poll`] from the TUI
 /// loop; the worker thread is detached and never waited on at exit.
 ///
-/// The worker fails closed for fetching: it creates and validates the
-/// absolute app cache directory (symlinks and non-directories are
-/// rejected) and holds a stable, nonblocking exclusive OS file lock for
-/// the whole check, persisting a negative reservation before touching
-/// the network, so concurrent launches fetch once and an interrupted
-/// fetch still suppresses requests for the full window. Manual
-/// `bexe check-update` attempts its check regardless.
+/// Fetching is best-effort: the worker uses an absolute app cache
+/// directory when it can create and validate one (symlinked or non-directory
+/// final components are rejected); if cache storage is unavailable or unsafe
+/// the check still runs without caching, so later launches may request again.
+/// Concurrent launches or interrupted checks may also issue another
+/// background request. Manual `bexe check-update` attempts its check
+/// regardless.
 ///
 /// The first received version is cached inside the handle, so polling keeps
 /// returning it: a notice found on one surface (picker or dashboard) stays
@@ -262,9 +254,9 @@ pub fn check_now() -> Result<Report, UpdateError> {
                 retry_after: error.retry_after,
             },
         };
-        // Best-effort cache refresh through the same validated anchored
-        // handle; the manual network check above runs even when the cache
-        // directory is unusable.
+        // Best-effort cache refresh through the same validated cache
+        // directory; the manual network check above runs even when the
+        // cache directory is unusable.
         if let Some(cache_dir) = platform::user_cache_dir()
             .as_deref()
             .filter(|dir| dir.is_absolute())
@@ -445,21 +437,14 @@ fn worker(sender: mpsc::SyncSender<String>, cache_dir: Option<&std::path::Path>)
 }
 
 /// The complete background-check flow with the fetch and the current time
-/// injected. Fetching fails closed: the app cache directory is created and
-/// validated first (an absolute, real directory or nothing happens), then
-/// the whole check runs under a nonblocking exclusive OS file lock — one
-/// background check per cache directory, released automatically if the
-/// process exits — re-checking cache freshness under the lock and
-/// reserving a negative entry before the request, so an interrupted fetch
-/// still suppresses requests for the full window. Manual `bexe
-/// check-update` still attempts its check without any of this. All cache,
-/// lock and network I/O stays inside this worker path and is best-effort.
-///
-/// The clock is injected and sampled twice: once before the first cache
-/// check and again after the lock is held. Every locked decision — the
-/// freshness re-check, the reservation timestamp and the final writes —
-/// uses the locked sample, so a pause between the checks cannot make a
-/// cache that is fresh under the locked clock look stale (or vice versa).
+/// injected. Fetching is best-effort: an absolute cache directory is used
+/// when it can be created and validated; unavailable or unsafe cache storage
+/// simply means the check runs without caching. A missing or stale cache
+/// entry (or an unreadable one) leads to exactly one fetch, and the positive
+/// or negative result is written back best-effort afterwards. Concurrent
+/// launches, interrupted checks or a failed cache write may issue another
+/// background request; manual `bexe check-update` attempts its check
+/// regardless.
 #[cfg(feature = "update-check")]
 fn worker_with(
     sender: mpsc::SyncSender<String>,
@@ -467,85 +452,49 @@ fn worker_with(
     clock: impl Fn() -> u64,
     fetch: impl Fn() -> Result<String, UpdateError>,
 ) {
-    // Fail closed: without an absolute cache directory no persistent
-    // reservation is possible, so a background fetch must not happen.
-    let Some(path) = cache_dir.filter(|dir| dir.is_absolute()) else {
-        return;
-    };
-    // Create and validate the anchored cache directory before any read,
-    // lock or reservation; anything unexpected skips the fetch silently.
-    let Ok(cache) = open_cache_dir(path) else {
-        return;
-    };
-    // Fail closed on an unreadable cache entry: neither fetch nor
-    // overwrite happens, the notice is simply skipped.
+    // The cache is best-effort: missing or unsafe cache storage simply means
+    // the check runs without a cache, so a later launch may request again.
+    let cache = cache_dir
+        .filter(|dir| dir.is_absolute())
+        .and_then(|path| open_cache_dir(path).ok());
     let now = clock();
-    match fresh_entry(&cache, now) {
-        Ok(Some(entry)) => {
-            deliver_notice(&sender, entry);
-            return;
-        }
-        Ok(None) => {}
-        Err(()) => return,
-    }
-    // One background fetch at a time across processes: a held lock means
-    // another check is already in progress. The lock file is stable and
-    // never removed; only the OS lock is released.
-    let Some(_lock) = cache.try_lock() else {
-        return;
-    };
-    // Re-sample the clock under the lock: the locked sample governs the
-    // freshness double-check, the reservation and every later write.
-    let now = clock();
-    // Double-check under the lock: the winner of an earlier concurrent
-    // attempt may have refreshed the cache while this one was locking.
-    match fresh_entry(&cache, now) {
-        Ok(Some(entry)) => {
-            deliver_notice(&sender, entry);
-            return;
-        }
-        Ok(None) => {}
-        Err(()) => return,
-    }
-    // Persist a negative reservation BEFORE fetching so an interrupted or
-    // killed fetch still suppresses background requests for the full
-    // window. A failed reservation skips the fetch entirely.
-    if !cache.write_cache(&CacheFile {
-        v: CACHE_VERSION,
-        checked_at: now,
-        latest: None,
-        retry_after: None,
-    }) {
+    if let Some(cache) = &cache
+        && let Ok(Some(entry)) = fresh_entry(cache, now)
+    {
+        deliver_notice(&sender, entry);
         return;
     }
     match fetch() {
         Ok(latest) => {
-            cache.write_cache(&CacheFile {
-                v: CACHE_VERSION,
-                checked_at: now,
-                latest: Some(latest.clone()),
-                retry_after: None,
-            });
+            if let Some(cache) = &cache {
+                cache.write_cache(&CacheFile {
+                    v: CACHE_VERSION,
+                    checked_at: now,
+                    latest: Some(latest.clone()),
+                    retry_after: None,
+                });
+            }
             if is_newer(&latest) {
                 let _ = sender.try_send(latest);
             }
         }
         Err(error) => {
             // Negative results are cached too, extended by Retry-After.
-            cache.write_cache(&CacheFile {
-                v: CACHE_VERSION,
-                checked_at: now,
-                latest: None,
-                retry_after: error.retry_after,
-            });
+            if let Some(cache) = &cache {
+                cache.write_cache(&CacheFile {
+                    v: CACHE_VERSION,
+                    checked_at: now,
+                    latest: None,
+                    retry_after: error.retry_after,
+                });
+            }
         }
     }
 }
 
-/// Returns the fresh cache entry, if any: a missing or stale entry leads
-/// to a fetch while any fresh entry (positive or negative) suppresses it.
-/// An entry that cannot be read at all is an error — callers fail closed
-/// instead of fetching over an unusable cache entry.
+/// Returns the fresh cache entry, if any: a missing, stale or unreadable
+/// entry does not suppress a best-effort fetch, while any fresh entry
+/// (positive or negative) does.
 #[cfg(feature = "update-check")]
 fn fresh_entry(cache: &CacheDir, now: u64) -> Result<Option<CacheFile>, ()> {
     Ok(cache.read_cache()?.filter(|entry| is_fresh(entry, now)))
@@ -561,15 +510,15 @@ fn deliver_notice(sender: &mpsc::SyncSender<String>, entry: CacheFile) {
 }
 
 // ---------------------------------------------------------------------------
-// Anchored cache directory (validated handle; symlinks never redirect I/O)
+// Cache directory (structural checks and bounded reads)
 // ---------------------------------------------------------------------------
 //
-// Only the app cache directory itself and the entries inside it are
-// validated and rejected on surprises. Ancestor components of the path
-// are honored as the user configured them (for example a legitimately
-// symlinked home or cache location): the cache is display-only and
-// user-owned, so ancestors are environment configuration rather than
-// untrusted input and are never walked or second-guessed here.
+// The cache is user-owned and best-effort. Only the app cache directory
+// itself and entries inside it are checked structurally: the final directory
+// component must be a real directory (pre-existing symlink/reparse points are
+// rejected), ancestors are honored as configured, and non-regular, linked or
+// oversized entries are not read or replaced. No filesystem capability probes
+// or permission predictions are performed.
 
 /// Maximum cache-file size read from disk. Anything larger is rejected
 /// instead of parsed: the cache is written by this crate alone and is
@@ -577,232 +526,53 @@ fn deliver_notice(sender: &mpsc::SyncSender<String>, entry: CacheFile) {
 #[cfg(feature = "update-check")]
 const MAX_CACHE_BYTES: usize = 64 * 1024;
 
-/// Opens (creating when missing) and validates the app cache directory
-/// before any cache read, lock or reservation; failures fail closed.
-///
-/// Relative paths are rejected. On Unix the final component is opened
-/// with `O_NOFOLLOW|O_DIRECTORY`, so a symlink or non-directory is
-/// rejected instead of followed, and every cache, lock and temp operation
-/// runs through `openat`/`renameat`/`unlinkat` on the held handle. On
-/// Windows symlink and reparse-point entries are rejected before and
-/// after creation and before each entry is used.
-#[cfg(all(feature = "update-check", unix))]
-struct CacheDir {
-    dir: std::os::fd::OwnedFd,
-}
+/// Temporary cache file naming and stale-file cleanup bound.
+#[cfg(feature = "update-check")]
+const TEMP_PREFIX: &str = "update-check.";
+#[cfg(feature = "update-check")]
+const TEMP_SUFFIX: &str = ".tmp";
+#[cfg(feature = "update-check")]
+const STALE_TEMP_AGE: Duration = Duration::from_secs(60 * 60);
+#[cfg(feature = "update-check")]
+const MAX_TEMP_SCAN_ENTRIES: usize = 64;
 
-/// The exclusive OS file lock guard: released on drop (and automatically
-/// when the process exits); the stable lock file itself is never removed.
-#[cfg(all(feature = "update-check", unix))]
-type CheckLock = nix::fcntl::Flock<std::os::fd::OwnedFd>;
-
-#[cfg(all(feature = "update-check", unix))]
-fn open_cache_dir(path: &std::path::Path) -> std::io::Result<CacheDir> {
-    use nix::fcntl::OFlag;
-    use nix::sys::stat::Mode;
-    if !path.is_absolute() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "cache directory must be absolute",
-        ));
-    }
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let flags = OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
-    let dir = match nix::fcntl::open(path, flags, Mode::empty()) {
-        Ok(dir) => dir,
-        // Create the missing directory and reopen it: a racing symlink or
-        // a non-directory in between still fails closed on the reopen.
-        Err(nix::errno::Errno::ENOENT) => {
-            std::fs::create_dir(path)?;
-            nix::fcntl::open(path, flags, Mode::empty())?
-        }
-        Err(errno) => return Err(std::io::Error::from(errno)),
-    };
-    Ok(CacheDir { dir })
-}
-
-#[cfg(all(feature = "update-check", unix))]
-impl CacheDir {
-    /// Reads the cache through the anchored handle.
-    ///
-    /// `Ok(None)` means there is nothing usable to read: the entry is
-    /// missing, corrupt or carries a foreign format version. `Err(())`
-    /// means the entry exists but cannot be trusted as a regular cache
-    /// file — a permission or I/O error, a symlink, a non-regular file
-    /// (directory or FIFO) or an oversized file. The open uses
-    /// `O_NONBLOCK` so opening a FIFO cannot stall, and the read is
-    /// capped so an oversized file is rejected instead of consumed.
-    fn read_cache(&self) -> Result<Option<CacheFile>, ()> {
-        use nix::fcntl::OFlag;
-        use nix::sys::stat::{Mode, SFlag, fstat};
-        let file = match nix::fcntl::openat(
-            &self.dir,
-            CACHE_FILE_NAME,
-            OFlag::O_RDONLY | OFlag::O_NONBLOCK | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
-            Mode::empty(),
-        ) {
-            Ok(file) => file,
-            // A missing entry simply means no cache yet.
-            Err(nix::errno::Errno::ENOENT) => return Ok(None),
-            // ELOOP is the symlink rejection; everything else is I/O we
-            // cannot trust the entry through.
-            Err(_) => return Err(()),
-        };
-        // Only a regular file is ever parsed: directories and FIFOs
-        // (which O_NONBLOCK kept the open from stalling on) are refused.
-        let stat = fstat(&file).map_err(|_| ())?;
-        let file_type = SFlag::from_bits_truncate(stat.st_mode) & SFlag::S_IFMT;
-        if file_type != SFlag::S_IFREG {
-            return Err(());
-        }
-        let mut bytes = Vec::new();
-        let mut buffer = [0u8; 4096];
-        loop {
-            match nix::unistd::read(&file, &mut buffer) {
-                Ok(0) => break,
-                Ok(count) => {
-                    bytes.extend_from_slice(&buffer[..count]);
-                    if bytes.len() > MAX_CACHE_BYTES {
-                        return Err(());
-                    }
-                }
-                Err(nix::errno::Errno::EINTR) => continue,
-                Err(_) => return Err(()),
-            }
-        }
-        Ok(parse_cache(&bytes))
-    }
-
-    /// One nonblocking exclusive claim attempt on the stable lock file.
-    /// `None` means another background check holds the lock or the entry
-    /// is unusable (symlink, non-regular, oversized); the fetch is skipped.
-    fn try_lock(&self) -> Option<CheckLock> {
-        use nix::fcntl::{Flock, FlockArg, OFlag};
-        use nix::sys::stat::{Mode, SFlag, fstat};
-        let file = nix::fcntl::openat(
-            &self.dir,
-            LOCK_FILE_NAME,
-            OFlag::O_RDWR
-                | OFlag::O_CREAT
-                | OFlag::O_NONBLOCK
-                | OFlag::O_NOFOLLOW
-                | OFlag::O_CLOEXEC,
-            Mode::S_IRUSR | Mode::S_IWUSR,
-        )
-        .ok()?;
-        // Only a regular, small lock file is usable: a FIFO (kept
-        // nonblocking above) or an oversized replacement skips the fetch.
-        let stat = fstat(&file).ok()?;
-        let file_type = SFlag::from_bits_truncate(stat.st_mode) & SFlag::S_IFMT;
-        if file_type != SFlag::S_IFREG || stat.st_size > MAX_CACHE_BYTES as i64 {
-            return None;
-        }
-        Flock::lock(file, FlockArg::LockExclusiveNonblock).ok()
-    }
-
-    /// Atomic best-effort write through a dedicated temp file created with
-    /// `O_EXCL|O_NOFOLLOW` and mode 0600, renamed with `renameat`. Only a
-    /// temp file this call created is ever removed.
-    fn write_cache(&self, cache: &CacheFile) -> bool {
-        use nix::fcntl::OFlag;
-        use nix::sys::stat::Mode;
-        use nix::unistd::UnlinkatFlags::NoRemoveDir;
-        let Some(text) = toml::to_string(cache).ok() else {
-            return false;
-        };
-        for candidate in 0..32 {
-            let temp = format!("update-check.{}.{}.tmp", std::process::id(), candidate);
-            let file = match nix::fcntl::openat(
-                &self.dir,
-                std::path::Path::new(&temp),
-                OFlag::O_WRONLY
-                    | OFlag::O_CREAT
-                    | OFlag::O_EXCL
-                    | OFlag::O_NOFOLLOW
-                    | OFlag::O_CLOEXEC,
-                Mode::S_IRUSR | Mode::S_IWUSR,
-            ) {
-                Ok(file) => file,
-                // Someone else's file, symlink or debris holds this name:
-                // never touch it, try the next candidate instead.
-                Err(nix::errno::Errno::EEXIST | nix::errno::Errno::ELOOP) => continue,
-                Err(_) => return false,
-            };
-            let written = write_fully(&file, text.as_bytes());
-            if written
-                && nix::fcntl::renameat(
-                    &self.dir,
-                    std::path::Path::new(&temp),
-                    &self.dir,
-                    CACHE_FILE_NAME,
-                )
-                .is_ok()
-            {
-                return true;
-            }
-            // Failure: clean up only the temp file this call created.
-            let _ = nix::unistd::unlinkat(&self.dir, std::path::Path::new(&temp), NoRemoveDir);
-            return false;
-        }
-        false
-    }
-}
-
-/// Writes the whole buffer through a file descriptor.
-#[cfg(all(feature = "update-check", unix))]
-fn write_fully(fd: &std::os::fd::OwnedFd, bytes: &[u8]) -> bool {
-    let mut offset = 0;
-    while offset < bytes.len() {
-        match nix::unistd::write(fd, &bytes[offset..]) {
-            Ok(0) => return false,
-            Ok(count) => offset += count,
-            Err(nix::errno::Errno::EINTR) => continue,
-            Err(_) => return false,
-        }
-    }
-    true
-}
-
-/// The exclusive OS file lock guard holding the locked file handle: the
-/// lock is released on drop (and automatically when the process exits);
-/// the stable lock file itself is never removed.
+/// `FILE_ATTRIBUTE_REPARSE_POINT` from the Windows file attributes; kept
+/// as a local constant so no extra `windows-sys` feature is needed.
 #[cfg(all(feature = "update-check", windows))]
-struct CheckLock {
-    file: std::fs::File,
-}
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 
-#[cfg(all(feature = "update-check", windows))]
-impl Drop for CheckLock {
-    fn drop(&mut self) {
-        use std::os::windows::io::AsRawHandle;
-        use windows_sys::Win32::Storage::FileSystem::UnlockFileEx;
-        use windows_sys::Win32::System::IO::OVERLAPPED;
-        // The byte-range lock lives as long as the handle stays open;
-        // unlocking releases it explicitly before the handle closes.
-        let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
-        unsafe {
-            UnlockFileEx(self.file.as_raw_handle(), 0, 1, 0, &mut overlapped);
-        }
-    }
-}
-
-/// True for symlink and reparse-point entries, which are never followed.
-#[cfg(all(feature = "update-check", windows))]
+/// True for symlink entries and, on Windows, reparse points: cache I/O
+/// rejects pre-existing entries instead of following them.
+#[cfg(feature = "update-check")]
 fn is_reparse_point(metadata: &std::fs::Metadata) -> bool {
-    use std::os::windows::fs::MetadataExt;
-    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
-    metadata.file_type().is_symlink()
-        || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    metadata.file_type().is_symlink() || reparse_attribute(metadata)
 }
 
+/// The Windows reparse-point attribute check; always false elsewhere.
 #[cfg(all(feature = "update-check", windows))]
+fn reparse_attribute(metadata: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
+/// Non-Windows hosts have no reparse-point attribute to check; plain
+/// symlinks are already covered by `file_type().is_symlink()`.
+#[cfg(all(feature = "update-check", not(windows)))]
+fn reparse_attribute(_metadata: &std::fs::Metadata) -> bool {
+    false
+}
+
+/// The validated app cache directory: the final component is a real
+/// directory (pre-existing symlink and reparse-point entries are rejected).
+#[cfg(feature = "update-check")]
 struct CacheDir {
     path: std::path::PathBuf,
 }
 
-#[cfg(all(feature = "update-check", windows))]
+/// Opens (creating when missing) and validates the app cache directory
+/// before any cache read or write. Failures mean the check runs without a
+/// cache; no write happens through a rejected directory.
+#[cfg(feature = "update-check")]
 fn open_cache_dir(path: &std::path::Path) -> std::io::Result<CacheDir> {
     if !path.is_absolute() {
         return Err(std::io::Error::new(
@@ -810,8 +580,8 @@ fn open_cache_dir(path: &std::path::Path) -> std::io::Result<CacheDir> {
             "cache directory must be absolute",
         ));
     }
-    // A pre-existing entry at the app cache directory that is a symlink or
-    // reparse point is rejected before anything is created through it.
+    // A pre-existing entry that is a symlink, reparse point or
+    // non-directory is rejected before anything is created through it.
     if let Ok(metadata) = std::fs::symlink_metadata(path)
         && (is_reparse_point(&metadata) || !metadata.is_dir())
     {
@@ -821,7 +591,7 @@ fn open_cache_dir(path: &std::path::Path) -> std::io::Result<CacheDir> {
         ));
     }
     std::fs::create_dir_all(path)?;
-    // Re-validate after creation so a racing reparse point cannot pass.
+    // Re-validate after creation so a racing symlink cannot pass.
     let metadata = std::fs::symlink_metadata(path)?;
     if is_reparse_point(&metadata) || !metadata.is_dir() {
         return Err(std::io::Error::new(
@@ -834,16 +604,73 @@ fn open_cache_dir(path: &std::path::Path) -> std::io::Result<CacheDir> {
     })
 }
 
-#[cfg(all(feature = "update-check", windows))]
+#[cfg(all(feature = "update-check", unix))]
+fn open_cache_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let flags = nix::fcntl::OFlag::O_NOFOLLOW.bits() | nix::fcntl::OFlag::O_NONBLOCK.bits();
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(flags)
+        .open(path)
+}
+
+#[cfg(all(feature = "update-check", not(unix)))]
+fn open_cache_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    std::fs::File::open(path)
+}
+
+#[cfg(all(feature = "update-check", unix))]
+fn create_temp_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+}
+
+#[cfg(all(feature = "update-check", not(unix)))]
+fn create_temp_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+}
+
+#[cfg(feature = "update-check")]
+fn unpadded_decimal(value: &str) -> bool {
+    !value.is_empty()
+        && value.bytes().all(|byte| byte.is_ascii_digit())
+        && (value.len() == 1 || !value.starts_with('0'))
+}
+
+#[cfg(feature = "update-check")]
+fn is_own_temp_name(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix(TEMP_PREFIX) else {
+        return false;
+    };
+    let Some(rest) = rest.strip_suffix(TEMP_SUFFIX) else {
+        return false;
+    };
+    let Some((pid, candidate)) = rest.split_once('.') else {
+        return false;
+    };
+    unpadded_decimal(pid)
+        && unpadded_decimal(candidate)
+        && candidate.parse::<u8>().is_ok_and(|value| value < 32)
+}
+
+#[cfg(feature = "update-check")]
 impl CacheDir {
-    /// Reads the cache through a verified entry.
+    /// Reads the cache entry.
     ///
     /// `Ok(None)` means there is nothing usable to read: the entry is
     /// missing, corrupt or carries a foreign format version. `Err(())`
     /// means the entry exists but cannot be trusted as a regular cache
     /// file — a permission or I/O error, a symlink or reparse point, a
-    /// non-regular file or an oversized file. The handle comes from a
-    /// non-reparse metadata check, and the read is capped.
+    /// non-regular file (directory or FIFO) or an oversized file. The
+    /// metadata check and Unix no-follow/nonblocking open prevent a FIFO
+    /// stall or symlink follow, and the read is capped.
     fn read_cache(&self) -> Result<Option<CacheFile>, ()> {
         use std::io::Read;
         let path = self.path.join(CACHE_FILE_NAME);
@@ -858,7 +685,11 @@ impl CacheDir {
         if metadata.len() > MAX_CACHE_BYTES as u64 {
             return Err(());
         }
-        let mut file = std::fs::File::open(&path).map_err(|_| ())?;
+        let mut file = open_cache_file(&path).map_err(|_| ())?;
+        let opened = file.metadata().map_err(|_| ())?;
+        if !opened.is_file() || opened.len() > MAX_CACHE_BYTES as u64 {
+            return Err(());
+        }
         let mut bytes = Vec::new();
         file.by_ref()
             .take(MAX_CACHE_BYTES as u64 + 1)
@@ -870,54 +701,53 @@ impl CacheDir {
         Ok(parse_cache(&bytes))
     }
 
-    /// One nonblocking exclusive claim attempt on the stable lock file via
-    /// `LockFileEx`; `None` means another background check holds the lock
-    /// or the entry is unusable (symlink/reparse point).
-    fn try_lock(&self) -> Option<CheckLock> {
-        use std::os::windows::io::AsRawHandle;
-        use windows_sys::Win32::Storage::FileSystem::{
-            LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx,
-        };
-        use windows_sys::Win32::System::IO::OVERLAPPED;
-        let path = self.path.join(LOCK_FILE_NAME);
-        if let Ok(metadata) = std::fs::symlink_metadata(&path)
-            && is_reparse_point(&metadata)
-        {
-            return None;
-        }
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .open(&path)
-            .ok()?;
-        let metadata = file.metadata().ok()?;
-        if !metadata.is_file()
-            || is_reparse_point(&metadata)
-            || metadata.len() > MAX_CACHE_BYTES as u64
-        {
-            return None;
-        }
-        let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
-        let locked = unsafe {
-            LockFileEx(
-                file.as_raw_handle(),
-                LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
-                0,
-                1,
-                0,
-                &mut overlapped,
-            )
-        };
-        (locked != 0).then(|| CheckLock { file })
+    /// Removes stale temporary cache files older than one hour so repeated
+    /// interrupted writes cannot accumulate unbounded temp files. Only a
+    /// bounded number of directory entries is examined per write, the name
+    /// must match this crate's exact `update-check.<pid>.<0..31>.tmp` format,
+    /// and only regular non-reparse files are considered. Best-effort.
+    fn cleanup_stale_temps(&self) {
+        self.cleanup_stale_temps_with_limit(MAX_TEMP_SCAN_ENTRIES);
     }
 
-    /// Atomic best-effort write through a dedicated temp file created with
-    /// `create_new` (never following or replacing an existing entry) and
-    /// renamed into place. A symlinked or reparsed cache entry is never
-    /// replaced; only a temp file this call created is ever removed.
+    fn cleanup_stale_temps_with_limit(&self, limit: usize) {
+        let Ok(entries) = std::fs::read_dir(&self.path) else {
+            return;
+        };
+        let now = std::time::SystemTime::now();
+        for entry in entries.take(limit).flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            if !is_own_temp_name(name) {
+                continue;
+            }
+            let path = entry.path();
+            let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if !metadata.is_file() || is_reparse_point(&metadata) {
+                continue;
+            }
+            let Ok(modified) = metadata.modified() else {
+                continue;
+            };
+            if now
+                .duration_since(modified)
+                .is_ok_and(|age| age >= STALE_TEMP_AGE)
+            {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
+
+    /// Atomic best-effort write through a fresh exclusive temp file. The
+    /// destination is only replaced when it is missing or a regular,
+    /// non-reparse file within the cache size cap. Failures are silent.
     fn write_cache(&self, cache: &CacheFile) -> bool {
         use std::io::Write;
+        self.cleanup_stale_temps();
         let Some(text) = toml::to_string(cache).ok() else {
             return false;
         };
@@ -928,11 +758,7 @@ impl CacheDir {
                 std::process::id(),
                 candidate
             ));
-            let mut file = match std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&temp)
-            {
+            let mut file = match create_temp_file(&temp) {
                 Ok(file) => file,
                 // Someone else's file, symlink or debris holds this name:
                 // never touch it, try the next candidate instead.
@@ -941,13 +767,18 @@ impl CacheDir {
             };
             let written = file.write_all(text.as_bytes()).and_then(|_| file.flush());
             drop(file);
-            if std::fs::symlink_metadata(&cache_path)
-                .is_ok_and(|metadata| is_reparse_point(&metadata))
-            {
-                let _ = std::fs::remove_file(&temp);
-                return false;
-            }
-            if written.is_ok() && std::fs::rename(&temp, &cache_path).is_ok() {
+            let destination_ok = match std::fs::symlink_metadata(&cache_path) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+                Ok(metadata)
+                    if metadata.is_file()
+                        && !is_reparse_point(&metadata)
+                        && metadata.len() <= MAX_CACHE_BYTES as u64 =>
+                {
+                    true
+                }
+                _ => false,
+            };
+            if written.is_ok() && destination_ok && std::fs::rename(&temp, &cache_path).is_ok() {
                 return true;
             }
             // Failure: clean up only the temp file this call created.
@@ -1009,7 +840,7 @@ fn is_fresh(cache: &CacheFile, now: u64) -> bool {
 mod tests {
     use super::*;
 
-    /// Convenience for tests: the validated anchored handle for a path.
+    /// Convenience for tests: the validated cache directory for a path.
     #[cfg(feature = "update-check")]
     fn handle(dir: &std::path::Path) -> CacheDir {
         open_cache_dir(dir).unwrap()
@@ -1165,10 +996,8 @@ mod tests {
     fn unreadable_cache_entry_is_an_error_not_a_silent_miss() {
         // A permission-denied cache entry must surface as Err so the
         // worker fails closed instead of overwriting it. Root bypasses
-        // the permission bits, so the assertion is skipped for root.
-        if nix::unistd::geteuid().is_root() {
-            return;
-        }
+        // the permission bits: if a mode-000 file still opens, the test
+        // is skipped.
         let temp = tempfile::tempdir().unwrap();
         let dir = handle(temp.path());
         let entry = temp.path().join(CACHE_FILE_NAME);
@@ -1182,8 +1011,12 @@ mod tests {
         .unwrap();
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&entry, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::File::open(&entry).is_ok() {
+            return;
+        }
         assert!(matches!(dir.read_cache(), Err(())));
-        // The worker refuses to fetch or overwrite an unreadable entry.
+        // An unreadable entry is ignored for this best-effort check: the
+        // fetch still runs, and a failed write never blocks it.
         let calls = std::cell::Cell::new(0);
         let (sender, receiver) = mpsc::sync_channel(1);
         worker_with(
@@ -1196,40 +1029,18 @@ mod tests {
             },
         );
         drop(receiver);
-        assert_eq!(calls.get(), 0);
+        assert_eq!(calls.get(), 1);
     }
 
     #[cfg(unix)]
     #[test]
     #[cfg(feature = "update-check")]
-    fn fifo_and_oversized_cache_entries_are_errors_not_a_silent_miss() {
-        // A FIFO at the cache name cannot stall the open (O_NONBLOCK)
-        // and is refused as a non-regular file; a huge file is refused
-        // as oversized; neither ever triggers a fetch.
-        let temp = tempfile::tempdir().unwrap();
-        let dir = handle(temp.path());
-        nix::unistd::mkfifo(
-            &temp.path().join(CACHE_FILE_NAME),
-            nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR,
-        )
-        .unwrap();
-        assert!(matches!(dir.read_cache(), Err(())));
-        let calls = std::cell::Cell::new(0);
-        let (sender, receiver) = mpsc::sync_channel(1);
-        worker_with(
-            sender,
-            Some(temp.path()),
-            || 1_000_000,
-            || {
-                calls.set(calls.get() + 1);
-                Ok("0.9.0".to_owned())
-            },
-        );
-        drop(receiver);
-        assert_eq!(calls.get(), 0);
-
-        // An oversized regular file is likewise refused, and a small
-        // corrupt file remains a benign miss.
+    fn oversized_and_non_regular_cache_entries_are_errors_not_a_silent_miss() {
+        // A huge regular file is refused as oversized; a directory at the
+        // cache name is refused as a non-regular file. (A FIFO reaches the
+        // same pre-open `is_file` rejection, which keeps the read from ever
+        // stalling on it.) With best-effort caching the fetch still runs
+        // instead of being cached.
         let temp = tempfile::tempdir().unwrap();
         let dir = handle(temp.path());
         let oversized = vec![b'x'; MAX_CACHE_BYTES + 1];
@@ -1247,7 +1058,7 @@ mod tests {
             },
         );
         drop(receiver);
-        assert_eq!(calls.get(), 0);
+        assert_eq!(calls.get(), 1);
 
         // A directory at the cache name is refused, not silently skipped.
         let temp = tempfile::tempdir().unwrap();
@@ -1399,9 +1210,6 @@ mod tests {
             Some("0.9.0")
         );
         assert_eq!(receiver.try_recv(), Ok("0.9.0".to_owned()));
-        // The stable lock file remains after the worker but is unlocked.
-        assert!(dir.join(LOCK_FILE_NAME).exists());
-        assert!(handle(&dir).try_lock().is_some());
 
         // A fresh positive cache delivers the notice without fetching.
         handle(&dir).write_cache(&CacheFile {
@@ -1452,41 +1260,6 @@ mod tests {
 
     #[test]
     #[cfg(feature = "update-check")]
-    fn worker_resamples_the_clock_under_the_lock() {
-        let temp = tempfile::tempdir().unwrap();
-        let dir = temp.path().to_path_buf();
-        // A fresh entry written at checked_at = 1360 is stale against an
-        // earlier reading of 1000, but fresh under the locked 1360: the
-        // worker must deliver the cached notice without fetching, and
-        // must not rewrite the reservation with the stale timestamp.
-        let entry = CacheFile {
-            v: CACHE_VERSION,
-            checked_at: 1360,
-            latest: Some("9.9.9".to_owned()),
-            retry_after: None,
-        };
-        handle(&dir).write_cache(&entry);
-        let times = [1000u64, 1360];
-        let calls = std::cell::Cell::new(0usize);
-        let clock_calls = std::cell::Cell::new(0usize);
-        let clock = || {
-            let index = clock_calls.get().min(times.len() - 1);
-            clock_calls.set(clock_calls.get() + 1);
-            times[index]
-        };
-        let (sender, receiver) = mpsc::sync_channel(1);
-        worker_with(sender, Some(&dir), clock, || {
-            calls.set(calls.get() + 1);
-            Ok("0.9.0".to_owned())
-        });
-        assert_eq!(receiver.try_recv(), Ok("9.9.9".to_owned()));
-        assert_eq!(calls.get(), 0);
-        // The cache is untouched: no reservation replaced the fresh entry.
-        assert_eq!(handle(&dir).read_cache().unwrap(), Some(entry));
-    }
-
-    #[test]
-    #[cfg(feature = "update-check")]
     fn fresh_install_creates_the_cache_directory_and_fetches_once() {
         let root = tempfile::tempdir().unwrap();
         // Fresh writable root whose app cache child does not exist yet.
@@ -1525,6 +1298,66 @@ mod tests {
         drop(receiver);
     }
 
+    #[cfg(unix)]
+    #[test]
+    #[cfg(feature = "update-check")]
+    fn fifo_cache_entry_is_rejected_without_blocking() {
+        use std::os::unix::fs::FileTypeExt;
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("bexe");
+        std::fs::create_dir(&dir).unwrap();
+        nix::unistd::mkfifo(
+            &dir.join(CACHE_FILE_NAME),
+            nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR,
+        )
+        .unwrap();
+        let cache = handle(&dir);
+        assert!(cache.read_cache().is_err());
+        let cache_entry = CacheFile {
+            v: CACHE_VERSION,
+            checked_at: 5,
+            latest: None,
+            retry_after: None,
+        };
+        assert!(!cache.write_cache(&cache_entry));
+        assert!(
+            std::fs::symlink_metadata(dir.join(CACHE_FILE_NAME))
+                .unwrap()
+                .file_type()
+                .is_fifo()
+        );
+        let entries: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(entries, vec![std::ffi::OsString::from(CACHE_FILE_NAME)]);
+    }
+
+    #[test]
+    #[cfg(feature = "update-check")]
+    fn cache_writes_refuse_oversized_destinations() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("bexe");
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join(CACHE_FILE_NAME);
+        let oversize = vec![b'x'; MAX_CACHE_BYTES + 1];
+        std::fs::write(&path, &oversize).unwrap();
+        let cache = handle(&dir);
+        let entry = CacheFile {
+            v: CACHE_VERSION,
+            checked_at: 5,
+            latest: None,
+            retry_after: None,
+        };
+        assert!(!cache.write_cache(&entry));
+        assert_eq!(std::fs::read(&path).unwrap(), oversize);
+        let entries: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(entries, vec![std::ffi::OsString::from(CACHE_FILE_NAME)]);
+    }
+
     #[test]
     #[cfg(feature = "update-check")]
     fn cache_write_is_atomic_and_best_effort() {
@@ -1543,7 +1376,7 @@ mod tests {
             .map(|entry| entry.unwrap().file_name())
             .collect();
         assert_eq!(entries, vec![std::ffi::OsString::from("update-check.toml")]);
-        // A cache path under a regular file can never be anchored: the
+        // A cache path under a regular file can never be opened: the
         // validation fails, nothing is written and the file in its way is
         // neither replaced nor damaged.
         let blocker = temp.path().join("blocker");
@@ -1607,23 +1440,23 @@ mod tests {
     fn write_cache_does_not_follow_a_symlink_candidate() {
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path();
-        let cache = CacheFile {
+        let entry = CacheFile {
             v: CACHE_VERSION,
             checked_at: 5,
             latest: None,
             retry_after: None,
         };
-        let anchored = handle(dir);
+        let cache = handle(dir);
         // A symlink at the first candidate name is never followed: the
         // target stays unchanged and the cache lands via a later name.
         let target = dir.join("target");
         std::fs::write(&target, b"keep").unwrap();
         let first = dir.join(format!("update-check.{}.0.tmp", std::process::id()));
         std::os::unix::fs::symlink(&target, &first).unwrap();
-        assert!(anchored.write_cache(&cache));
+        assert!(cache.write_cache(&entry));
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep");
         assert!(first.is_symlink());
-        assert_eq!(anchored.read_cache().unwrap().as_ref(), Some(&cache));
+        assert_eq!(cache.read_cache().unwrap().as_ref(), Some(&entry));
     }
 
     #[cfg(unix)]
@@ -1636,13 +1469,12 @@ mod tests {
         // Sentinels inside the redirect target must never be touched.
         let sentinel_cache = target.join(CACHE_FILE_NAME);
         std::fs::write(&sentinel_cache, b"sentinel cache").unwrap();
-        let sentinel_lock = target.join(LOCK_FILE_NAME);
-        std::fs::write(&sentinel_lock, b"sentinel lock").unwrap();
         let link = temp.path().join("bexe");
         std::os::unix::fs::symlink(&target, &link).unwrap();
 
-        // The background worker rejects the symlinked cache directory and
-        // never fetches; a manual-style anchored open fails the same way.
+        // The background worker never reads or writes through the rejected
+        // symlinked directory, but the best-effort check still fetches; a
+        // manual-style open fails the same way.
         let calls = std::cell::Cell::new(0);
         let (sender, receiver) = mpsc::sync_channel(1);
         worker_with(
@@ -1655,230 +1487,31 @@ mod tests {
             },
         );
         drop(receiver);
-        assert_eq!(calls.get(), 0);
+        assert_eq!(calls.get(), 1);
         assert!(open_cache_dir(&link).is_err());
         // Sentinels are unchanged and no new or temp files appeared.
         assert_eq!(
             std::fs::read_to_string(&sentinel_cache).unwrap(),
             "sentinel cache"
         );
-        assert_eq!(
-            std::fs::read_to_string(&sentinel_lock).unwrap(),
-            "sentinel lock"
-        );
         let mut entries: Vec<_> = std::fs::read_dir(&target)
             .unwrap()
             .map(|entry| entry.unwrap().file_name())
             .collect();
         entries.sort();
-        assert_eq!(
-            entries,
-            [
-                std::ffi::OsString::from("update-check.lock"),
-                std::ffi::OsString::from("update-check.toml"),
-            ]
-        );
+        assert_eq!(entries, [std::ffi::OsString::from("update-check.toml")]);
     }
 
     #[test]
     #[cfg(feature = "update-check")]
-    fn concurrent_workers_fetch_once_and_leave_a_positive_cache() {
+    fn failed_fetch_caches_a_negative_result_and_suppresses_retries() {
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path().to_path_buf();
         let now = 1_000_000;
-        let calls = std::sync::atomic::AtomicUsize::new(0);
-        // The first worker's fetch synchronously runs a second worker on the
-        // same cache directory while the lock and reservation are held: the
-        // second worker must not fetch.
-        let (sender, receiver) = mpsc::sync_channel(1);
-        worker_with(
-            sender,
-            Some(&dir),
-            || now,
-            || {
-                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                let (inner_sender, inner_receiver) = mpsc::sync_channel(1);
-                worker_with(
-                    inner_sender,
-                    Some(&dir),
-                    || now,
-                    || {
-                        calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                        Ok("8.8.8".to_owned())
-                    },
-                );
-                drop(inner_receiver);
-                Ok("0.9.0".to_owned())
-            },
-        );
-        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
-        assert_eq!(receiver.try_recv(), Ok("0.9.0".to_owned()));
-        // The final cache is the positive result; the stable lock file
-        // remains but every claim has been released.
-        let cache = handle(&dir);
-        assert_eq!(
-            cache.read_cache().unwrap().unwrap().latest.as_deref(),
-            Some("0.9.0")
-        );
-        assert!(dir.join(LOCK_FILE_NAME).exists());
-        assert!(cache.try_lock().is_some());
-    }
-
-    #[test]
-    #[cfg(feature = "update-check")]
-    fn simultaneous_workers_fetch_exactly_once() {
-        let temp = tempfile::tempdir().unwrap();
-        let dir = temp.path().to_path_buf();
-        let now = 1_000_000;
-        let calls = &std::sync::atomic::AtomicUsize::new(0);
-        // Two workers start simultaneously on a missing cache: either may
-        // win the exclusive OS lock, but the total is exactly one fetch.
-        let barrier = &std::sync::Barrier::new(2);
-        std::thread::scope(|scope| {
-            for _ in 0..2 {
-                let dir = dir.clone();
-                scope.spawn(move || {
-                    barrier.wait();
-                    let (sender, receiver) = mpsc::sync_channel(1);
-                    worker_with(
-                        sender,
-                        Some(&dir),
-                        || now,
-                        || {
-                            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                            Ok("0.9.0".to_owned())
-                        },
-                    );
-                    drop(receiver);
-                });
-            }
-        });
-        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
-        // One positive cache and one usable (unlocked) stable lock file.
-        let cache = handle(&dir);
-        assert_eq!(
-            cache.read_cache().unwrap().unwrap().latest.as_deref(),
-            Some("0.9.0")
-        );
-        assert!(dir.join(LOCK_FILE_NAME).exists());
-        assert!(cache.try_lock().is_some());
-    }
-
-    #[test]
-    #[cfg(feature = "update-check")]
-    fn lock_guard_is_exclusive_and_released_on_drop() {
-        let temp = tempfile::tempdir().unwrap();
-        let dir = handle(temp.path());
-        // While one guard is held, a second nonblocking claim fails.
-        let first = dir.try_lock().expect("first claim");
-        assert!(dir.try_lock().is_none());
-        // After the guard drops, the lock is immediately reclaimable and
-        // the stable lock file was never removed.
-        drop(first);
-        assert!(temp.path().join(LOCK_FILE_NAME).exists());
-        assert!(dir.try_lock().is_some());
-    }
-
-    #[test]
-    #[cfg(feature = "update-check")]
-    fn held_lock_skips_the_worker_fetch() {
-        let temp = tempfile::tempdir().unwrap();
-        let dir = temp.path().to_path_buf();
-        let now = 1_000_000;
-        // A held lock means another background check is in progress: the
-        // worker skips the fetch and the foreign claim is untouched.
-        let anchored = handle(&dir);
-        let held = anchored.try_lock().expect("held claim");
-        let calls = std::cell::Cell::new(0);
-        let (sender, receiver) = mpsc::sync_channel(1);
-        worker_with(
-            sender,
-            Some(&dir),
-            || now,
-            || {
-                calls.set(calls.get() + 1);
-                Ok("0.9.0".to_owned())
-            },
-        );
-        drop(receiver);
-        assert_eq!(calls.get(), 0);
-        // Releasing the claim makes the next worker fetch normally.
-        drop(held);
-        let (sender, receiver) = mpsc::sync_channel(1);
-        worker_with(
-            sender,
-            Some(&dir),
-            || now,
-            || {
-                calls.set(calls.get() + 1);
-                Ok("0.9.0".to_owned())
-            },
-        );
-        assert_eq!(calls.get(), 1);
-        drop(receiver);
-    }
-
-    #[test]
-    #[cfg(feature = "update-check")]
-    fn oversized_lock_entry_skips_the_worker_fetch() {
-        let temp = tempfile::tempdir().unwrap();
-        let dir = temp.path().to_path_buf();
-        let now = 1_000_000;
-        let calls = std::cell::Cell::new(0);
-        // A lock name occupied by an oversized regular file is unusable:
-        // fail closed without fetching or writing a reservation.
-        std::fs::write(dir.join(LOCK_FILE_NAME), vec![b'x'; MAX_CACHE_BYTES + 1]).unwrap();
-        let (sender, receiver) = mpsc::sync_channel(1);
-        worker_with(
-            sender,
-            Some(&dir),
-            || now,
-            || {
-                calls.set(calls.get() + 1);
-                Ok("0.9.0".to_owned())
-            },
-        );
-        drop(receiver);
-        assert_eq!(calls.get(), 0);
-        assert!(!dir.join(CACHE_FILE_NAME).exists());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    #[cfg(feature = "update-check")]
-    fn fifo_lock_entry_skips_the_worker_fetch() {
-        use nix::sys::stat::Mode;
-        let temp = tempfile::tempdir().unwrap();
-        let dir = temp.path().to_path_buf();
-        let now = 1_000_000;
-        let calls = std::cell::Cell::new(0);
-        // A FIFO at the lock name must neither stall the open nor allow a
-        // fetch: fail closed without writing a reservation.
-        nix::unistd::mkfifo(&dir.join(LOCK_FILE_NAME), Mode::S_IRUSR | Mode::S_IWUSR).unwrap();
-        let (sender, receiver) = mpsc::sync_channel(1);
-        worker_with(
-            sender,
-            Some(&dir),
-            || now,
-            || {
-                calls.set(calls.get() + 1);
-                Ok("0.9.0".to_owned())
-            },
-        );
-        drop(receiver);
-        assert_eq!(calls.get(), 0);
-        assert!(!dir.join(CACHE_FILE_NAME).exists());
-    }
-
-    #[test]
-    #[cfg(feature = "update-check")]
-    fn interrupted_fetch_leaves_a_fresh_reservation_that_blocks_retries() {
-        let temp = tempfile::tempdir().unwrap();
-        let dir = temp.path().to_path_buf();
-        let now = 1_000_000;
-        // A failed fetch (as an interrupted or killed one would leave its
-        // reservation) keeps the pre-fetch negative cache entry; a second
-        // worker inside the window must not fetch again.
+        // A failed fetch caches its negative result (including any
+        // server-requested retry delay): a second worker inside the
+        // window must not fetch again. Concurrent launches may still
+        // duplicate a request, which best-effort caching accepts.
         let (sender, receiver) = mpsc::sync_channel(1);
         worker_with(
             sender,
@@ -1890,9 +1523,6 @@ mod tests {
         let cached = handle(&dir).read_cache().unwrap().expect("negative cache");
         assert_eq!(cached.checked_at, now);
         assert_eq!(cached.latest, None);
-        // The stable lock file remains after the worker but is unlocked.
-        assert!(dir.join(LOCK_FILE_NAME).exists());
-        assert!(handle(&dir).try_lock().is_some());
         let (sender, receiver) = mpsc::sync_channel(1);
         let calls = std::cell::Cell::new(0);
         worker_with(
@@ -1910,9 +1540,9 @@ mod tests {
 
     #[test]
     #[cfg(feature = "update-check")]
-    fn missing_or_relative_cache_storage_never_fetches() {
-        // No cache directory, or one that is not absolute: the background
-        // worker skips the network entirely (manual checks are unaffected).
+    fn missing_or_relative_cache_storage_still_fetches() {
+        // No usable cache directory simply means the check runs without
+        // caching, so a later launch may request again (best-effort).
         let calls = std::cell::Cell::new(0);
         let (sender, receiver) = mpsc::sync_channel(1);
         worker_with(
@@ -1935,8 +1565,93 @@ mod tests {
                 Ok("0.9.0".to_owned())
             },
         );
-        assert_eq!(calls.get(), 0);
+        assert_eq!(calls.get(), 2);
         drop(receiver);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[cfg(feature = "update-check")]
+    fn unwritable_cache_directory_still_fetches_without_caching() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("bexe");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let restricted = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(dir.join("probe"))
+            .is_err();
+        if !restricted {
+            let _ = std::fs::remove_file(dir.join("probe"));
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            return;
+        }
+        let calls = std::cell::Cell::new(0);
+        let (sender, receiver) = mpsc::sync_channel(1);
+        worker_with(
+            sender,
+            Some(&dir),
+            || 1_000_000,
+            || {
+                calls.set(calls.get() + 1);
+                Ok("0.9.0".to_owned())
+            },
+        );
+        drop(receiver);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(calls.get(), 1);
+        assert!(!dir.join(CACHE_FILE_NAME).exists());
+    }
+
+    #[test]
+    #[cfg(feature = "update-check")]
+    fn stale_temp_files_are_cleaned_without_touching_fresh_or_lookalike_ones() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("bexe");
+        std::fs::create_dir(&dir).unwrap();
+        let stale = dir.join("update-check.999.0.tmp");
+        let fresh = dir.join("update-check.999.1.tmp");
+        let lookalike = dir.join("update-check.backup.tmp");
+        let padded = dir.join("update-check.999.01.tmp");
+        std::fs::write(&stale, b"stale").unwrap();
+        std::fs::write(&fresh, b"fresh").unwrap();
+        std::fs::write(&lookalike, b"lookalike").unwrap();
+        std::fs::write(&padded, b"padded").unwrap();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 60 * 60);
+        for path in [&stale, &lookalike, &padded] {
+            let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+            file.set_modified(old).unwrap();
+        }
+        let cache = handle(&dir);
+        let entry = CacheFile {
+            v: CACHE_VERSION,
+            checked_at: 5,
+            latest: None,
+            retry_after: None,
+        };
+        assert!(cache.write_cache(&entry));
+        assert!(!stale.exists());
+        assert!(fresh.exists());
+        assert!(lookalike.exists());
+        assert!(padded.exists());
+        // Bounded scan: with a limit of one entry, at most one of two stale
+        // valid temps can be removed.
+        let stale_two = dir.join("update-check.999.2.tmp");
+        let stale_three = dir.join("update-check.999.3.tmp");
+        std::fs::write(&stale_two, b"stale2").unwrap();
+        std::fs::write(&stale_three, b"stale3").unwrap();
+        for path in [&stale_two, &stale_three] {
+            let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+            file.set_modified(old).unwrap();
+        }
+        cache.cleanup_stale_temps_with_limit(1);
+        let remaining = [stale_two.exists(), stale_three.exists()]
+            .into_iter()
+            .filter(|exists| *exists)
+            .count();
+        assert!(remaining >= 1);
     }
 
     #[test]
