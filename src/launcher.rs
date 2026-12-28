@@ -424,6 +424,7 @@ mod tests {
             api_key_file: PathBuf::from("/tmp/basalt root/.api-key"),
             python: Some("python3".to_owned()),
             terminal: TerminalMode::Auto,
+            update_check: crate::config::UpdateCheckMode::Auto,
         }
     }
 

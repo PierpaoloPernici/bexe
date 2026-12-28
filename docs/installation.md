@@ -60,12 +60,20 @@ irm https://github.com/PierpaoloPernici/bexe/releases/latest/download/install.ps
 
 Re-run the installer command to upgrade to the latest release (or to a new `BEXE_VERSION`).
 
+Bexe also notifies you about new releases at startup: a background check runs at most once per 24 hours and shows a notice in the header. Disable it with `update_check = "off"`, `BEXE_NO_UPDATE_CHECK=1` or `--no-update-check`, and check manually with `bexe check-update`. See the [configuration guide](configuration.md#update-check).
+
 ## Build from source
 
 From the repository root, with Rust 1.88 or newer:
 
 ```sh
 cargo install --locked --path .
+```
+
+The default build includes the update check (`update-check` Cargo feature). For a TLS-free build without any update-check dependencies:
+
+```sh
+cargo install --locked --path . --no-default-features
 ```
 
 ## First launch

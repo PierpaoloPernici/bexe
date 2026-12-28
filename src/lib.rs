@@ -9,4 +9,5 @@ pub mod platform;
 mod status;
 mod telemetry;
 pub mod tui;
+pub mod update_check;
 pub mod validate;

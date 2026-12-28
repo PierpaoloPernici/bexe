@@ -404,8 +404,7 @@ impl Monitor {
         let (send, samples) = mpsc::sync_channel(1);
         let (stop, shutdown) = mpsc::channel();
         let worker = thread::spawn(move || {
-            let Ok(client) = Client::builder()
-                .no_proxy()
+            let Ok(client) = crate::update_check::local_client_builder()
                 .redirect(reqwest::redirect::Policy::none())
                 .timeout(Duration::from_millis(750))
                 .build()
@@ -588,7 +587,7 @@ mod tests {
             reply(200, "{}"),
             reply(200, r#"{"data":[]}"#),
         ]);
-        let client = Client::builder().no_proxy().build().unwrap();
+        let client = crate::update_check::local_client_builder().build().unwrap();
         assert!(sample(&client, &url, "").models.is_some());
         for request in requests.recv().unwrap() {
             assert!(!request.to_ascii_lowercase().contains("authorization:"));
@@ -609,8 +608,7 @@ mod tests {
                 r#"{"data":[{"id":"a","status":{"value":"loaded"},"context_length":8192,"running":1,"queued":1}]}"#,
             ),
         ]);
-        let client = Client::builder()
-            .no_proxy()
+        let client = crate::update_check::local_client_builder()
             .timeout(Duration::from_millis(750))
             .build()
             .unwrap();
@@ -662,7 +660,7 @@ mod tests {
             reply(200, "{}"),
             reply(401, r#"{"error":{"message":"missing or wrong API key"}}"#),
         ]);
-        let client = Client::builder().no_proxy().build().unwrap();
+        let client = crate::update_check::local_client_builder().build().unwrap();
         let snapshot = sample(&client, &url, "wrong");
         assert!(snapshot.unauthorized);
         assert!(snapshot.models.is_none());

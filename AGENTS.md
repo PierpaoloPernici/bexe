@@ -99,6 +99,15 @@ existing worker threads and blocking Reqwest clients for background HTTP.
   queued requests. Never retry automatically or wait for in-flight HTTP on shutdown. Leave
   allocation, defaults and configs alone.
 
+### Update check
+
+- Default-on, minimal and non-identifying: background checks make at most one request per 24 hours (positive and negative caching), strict `Location` parsing, silent failures, display only and never auto-install. The 24-hour limit and cache apply to background checks only; manual checks bypass and refresh them.
+- Background fetching fails closed: it creates and validates the absolute app cache directory before any cache read, lock or reservation (the directory and its entries are validated and rejected — linked, non-regular or oversized entries included — while ancestor components honor the configured user cache path), then holds a stable, nonblocking OS file lock on `update-check.lock` for the whole check — one background check per cache directory, released automatically when the holding process exits — re-checking cache freshness under the lock with a clock sampled under the lock and reserving a negative entry before the request. Without a usable cache directory or against a held lock it skips silently.
+- Zero startup latency: spawn after the first frame, gated on stdin+stdout `is_terminal()` in one place, with every filesystem and network operation inside a detached-on-`Drop` worker (`sync_channel(1)` + `try_send`). Never spawn on `bexe list`, non-TTY picker fallback or plain `bexe run`.
+- Disable wins across `update_check = "off"`, `BEXE_NO_UPDATE_CHECK=1` and `--no-update-check` (respecting the `--` forwarding boundary). `bexe check-update [--json]` is config-free, bypasses the cache read, refreshes it and exits 0 for up-to-date and update-available alike.
+- The update client alone honors the system proxy and bundled webpki DER roots; `Monitor`, `Controller` and test clients keep `.no_proxy()` plus an empty TLS root store and must build their clients inside worker threads.
+- Never surface update-check errors on `stdout`, OSC 2 or OSC 7501, and never send secrets, cookies or Basalt identifiers.
+
 ### Terminal integration
 
 - Use the current terminal only. Require stdout TTY, supported `TERM_PROGRAM` (Rex or

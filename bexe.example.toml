@@ -13,3 +13,6 @@ api_key_file = ".api-key"
 # python = "python3"
 # Terminal status reporting (Rex and Orca): auto, always or never.
 terminal = "auto"
+# Background release update check: auto or off. BEXE_NO_UPDATE_CHECK=1 and
+# --no-update-check also disable it.
+# update_check = "auto"

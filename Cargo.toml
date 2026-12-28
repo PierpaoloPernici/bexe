@@ -6,28 +6,41 @@ rust-version = "1.88"
 license-file = "LICENSE"
 description = "Terminal launcher and monitor for Basalt configurations"
 
+[features]
+default = ["update-check"]
+update-check = [
+    "dep:rustls",
+    "dep:webpki-root-certs",
+    "dep:semver",
+    "reqwest/rustls-no-provider",
+    "reqwest/system-proxy",
+]
+
 [dependencies]
 clap = { version = "4", features = ["derive"] }
 crossterm = "0.29"
 glob = "0.3"
 ratatui = "0.30"
 reqwest = { version = "0.13", default-features = false, features = ["blocking", "json"] }
+rustls = { version = "0.23", optional = true, default-features = false, features = ["ring", "std", "tls12"] }
+semver = { version = "1", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
 toml = "1"
 tui-big-text = "0.8"
 unicode-width = "0.2"
+webpki-root-certs = { version = "1", optional = true }
 
 [dev-dependencies]
 tempfile = "3"
 
 [target.'cfg(unix)'.dependencies]
-nix = { version = "0.32", features = ["signal"] }
+nix = { version = "0.32", features = ["signal", "fs", "user"] }
 signal-hook = "0.3"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Console", "Win32_System_JobObjects", "Win32_System_Threading"] }
+windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_IO", "Win32_System_JobObjects", "Win32_System_Threading"] }
 
 [profile.release]
 lto = true

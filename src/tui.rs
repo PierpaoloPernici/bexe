@@ -49,11 +49,24 @@ pub enum CrystalMode {
 }
 
 /// Session display settings local to Bexe.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 pub struct DisplayOptions {
     pub ascii: bool,
     pub no_animations: bool,
     pub crystal_mode: CrystalMode,
+    /// Background update check disabled via `--no-update-check`.
+    pub no_update_check: bool,
+}
+
+impl Default for DisplayOptions {
+    fn default() -> Self {
+        Self {
+            ascii: false,
+            no_animations: false,
+            crystal_mode: CrystalMode::Auto,
+            no_update_check: false,
+        }
+    }
 }
 
 /// Runs a single supervised Basalt dashboard session and returns its exit code.
@@ -84,6 +97,7 @@ pub fn run_session_with_display(
     let backend = CrosstermBackend::new(io::stdout());
     let mut terminal = Terminal::new(backend)?;
     terminal.clear()?;
+    let mut update = None;
     session::run(
         &mut terminal,
         config,
@@ -93,6 +107,7 @@ pub fn run_session_with_display(
         reports,
         false,
         display,
+        &mut update,
     )
 }
 
@@ -128,6 +143,11 @@ pub fn run_with_display(
         ValidationStatus,
     )>();
     let mut jobs = ValidationJobs::new();
+    // The update check spawns only after the first frame; the TTY gate and
+    // disable-wins precedence live in one place (update_check::spawn).
+    let mut update = None;
+    let mut update_latest: Option<String> = None;
+    let mut first_frame = true;
     let mut dirty = true;
     let mut session_epoch: u64 = 0;
     reports.write_picker_report_stdout(&TerminalReport::picker_idle());
@@ -146,10 +166,28 @@ pub fn run_with_display(
         }
         if dirty {
             terminal.draw(|frame| {
-                render(frame, &picker);
+                render(
+                    frame,
+                    &picker,
+                    update_notice_state(update_latest.as_deref(), frame.area().width, display),
+                );
                 theme::adapt(frame);
             })?;
             dirty = false;
+        }
+        if first_frame {
+            first_frame = false;
+            update = crate::update_check::spawn(config.update_check, display.no_update_check);
+        }
+        // The handle keeps returning the latest known update; only a change
+        // needs a redraw.
+        if let Some(latest) = update
+            .as_mut()
+            .and_then(crate::update_check::UpdateCheck::poll)
+            && update_latest.as_deref() != Some(latest.as_str())
+        {
+            update_latest = Some(latest);
+            dirty = true;
         }
         if !event::poll(std::time::Duration::from_millis(250))? {
             if shutdown.requested() {
@@ -178,6 +216,7 @@ pub fn run_with_display(
                         reports,
                         true,
                         display,
+                        &mut update,
                     )?;
                     if shutdown.requested() {
                         return Ok(());
@@ -384,32 +423,84 @@ pub(super) fn horizontal_margin(area: ratatui::layout::Rect) -> ratatui::layout:
     }
 }
 
-fn branded<'a>(mut line: Line<'a>, width: u16, accent: Style, muted: Style) -> Line<'a> {
+fn branded<'a>(
+    mut line: Line<'a>,
+    width: u16,
+    accent: Style,
+    muted: Style,
+    notice: Option<&'a str>,
+) -> Line<'a> {
     let version = concat!("  v", env!("CARGO_PKG_VERSION"));
     let quote = "Pick. Launch. Monitor.    ";
     let available = usize::from(width).saturating_sub(line.width());
     if available < 9 {
         return line;
     }
+    // Drop order: quote -> notice -> version -> bare BEXE. The update notice
+    // replaces the decorative quote slot; the slot is dropped before the
+    // version when space runs out.
     let version = if available >= version.len() + 9 {
         version
     } else {
         ""
     };
-    let quote = if available >= quote.len() + version.len() + 12 {
-        quote
-    } else {
-        ""
+    let (slot_text, slot_width) = match notice {
+        Some(notice) => (notice, cell_width(notice)),
+        None => (quote, quote.len()),
     };
-    let gap = available - 6 - version.len() - quote.len();
-    line.spans.extend([
-        Span::raw(" ".repeat(gap)),
-        Span::styled(quote, muted.add_modifier(Modifier::ITALIC)),
-        Span::styled("⬢ ", accent.remove_modifier(Modifier::BOLD)),
-        Span::styled("BEXE", Style::default().add_modifier(Modifier::BOLD)),
-        Span::styled(version, muted),
-    ]);
+    let slot_text = if available >= slot_width + version.len() + 12 {
+        Some(slot_text)
+    } else {
+        None
+    };
+    let slot_len = match (slot_text, notice) {
+        (Some(_), Some(notice)) => cell_width(notice),
+        (Some(_), None) => quote.len(),
+        (None, _) => 0,
+    };
+    let gap = available - 6 - version.len() - slot_len;
+    let mut spans = vec![Span::raw(" ".repeat(gap))];
+    if let Some(text) = slot_text {
+        let style = if notice.is_some() {
+            muted
+        } else {
+            muted.add_modifier(Modifier::ITALIC)
+        };
+        spans.push(Span::styled(text, style));
+    }
+    spans.push(Span::styled("⬢ ", accent.remove_modifier(Modifier::BOLD)));
+    spans.push(Span::styled(
+        "BEXE",
+        Style::default().add_modifier(Modifier::BOLD),
+    ));
+    spans.push(Span::styled(version, muted));
+    line.spans.extend(spans);
     line
+}
+
+fn cell_width(text: &str) -> usize {
+    unicode_width::UnicodeWidthStr::width(text)
+}
+
+/// Pure update-notice text for the branded header's right slot. Returns
+/// `None` unless an update is known and `width` leaves room for the notice
+/// plus the bare brand minimum.
+#[cfg(feature = "update-check")]
+pub(crate) fn update_notice(state: Option<&str>, width: u16, ascii: bool) -> Option<String> {
+    let latest = state?;
+    let text = if ascii {
+        format!("  Update {latest} available  ")
+    } else {
+        format!("  ⬆ Update {latest} available  ")
+    };
+    let needed = cell_width(&text) + 9;
+    (usize::from(width) >= needed).then_some(text)
+}
+
+/// Feature-off builds never show an update notice.
+#[cfg(not(feature = "update-check"))]
+pub(crate) fn update_notice(_state: Option<&str>, _width: u16, _ascii: bool) -> Option<String> {
+    None
 }
 
 // Keep the same three-cell gutter when the selection moves.
@@ -421,7 +512,15 @@ fn selection_marker(selected: bool, continuation: bool, accent: Style) -> Span<'
     }
 }
 
-fn render(frame: &mut Frame, picker: &Picker) {
+fn update_notice_state(
+    latest: Option<&str>,
+    width: u16,
+    display: DisplayOptions,
+) -> Option<String> {
+    update_notice(latest, width, display.ascii)
+}
+
+fn render(frame: &mut Frame, picker: &Picker, notice: Option<String>) {
     let mut area = frame.area();
     let wide = area.width >= 90;
     let width = area.width.min(116);
@@ -498,6 +597,7 @@ fn render(frame: &mut Frame, picker: &Picker) {
             width,
             accent,
             muted,
+            notice.as_deref(),
         ),
         top,
     );
@@ -833,7 +933,7 @@ mod tests {
         let picker = Picker::new(vec![valid_entry()]);
         let backend = TestBackend::new(100, 30);
         let mut terminal = Terminal::new(backend).unwrap();
-        terminal.draw(|frame| render(frame, &picker)).unwrap();
+        terminal.draw(|frame| render(frame, &picker, None)).unwrap();
         let buffer = terminal.backend().buffer();
         let text = buffer
             .content()
@@ -852,7 +952,7 @@ mod tests {
     fn buffer_text(picker: &Picker, width: u16, height: u16) -> String {
         let backend = TestBackend::new(width, height);
         let mut terminal = Terminal::new(backend).unwrap();
-        terminal.draw(|frame| render(frame, picker)).unwrap();
+        terminal.draw(|frame| render(frame, picker, None)).unwrap();
         terminal
             .backend()
             .buffer()
@@ -956,6 +1056,70 @@ mod tests {
         assert!(buffer_text(&picker, 100, 30).contains("Validation unavailable"));
     }
 
+    fn brand_line(width: u16, notice: Option<&str>) -> String {
+        let line = Line::raw("");
+        let bold = Style::default();
+        let muted = Style::default();
+        let branded = branded(line, width, bold, muted, notice);
+        branded
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect()
+    }
+
+    #[test]
+    fn branded_width_matrix_drops_quote_notice_version_in_order() {
+        // Wide: quote, brand and version all render.
+        let wide = brand_line(100, None);
+        assert!(wide.contains("Pick. Launch. Monitor."), "{wide}");
+        assert!(wide.contains("⬢ BEXE"), "{wide}");
+        assert!(
+            wide.contains(concat!("  v", env!("CARGO_PKG_VERSION"))),
+            "{wide}"
+        );
+
+        // Narrow: quote drops first, then version; bare BEXE stays.
+        let narrow = brand_line(20, None);
+        assert!(!narrow.contains("Pick."), "{narrow}");
+        assert!(narrow.contains("⬢ BEXE"), "{narrow}");
+
+        // The update notice replaces the quote slot at wide widths and is
+        // dropped before the version when space runs out.
+        let notice = "  Update 9.9.9 available  ";
+        let with_notice = brand_line(100, Some(notice));
+        assert!(
+            with_notice.contains("Update 9.9.9 available"),
+            "{with_notice}"
+        );
+        assert!(!with_notice.contains("Pick."), "{with_notice}");
+        assert!(with_notice.contains("⬢ BEXE"), "{with_notice}");
+        let tight = brand_line(20, Some(notice));
+        assert!(!tight.contains("Update"), "{tight}");
+        assert!(tight.contains("⬢ BEXE"), "{tight}");
+
+        // Every width keeps the layout within bounds (no panic, no overflow).
+        for width in 0..=120u16 {
+            let rendered = brand_line(width, Some(notice));
+            let cells = unicode_width::UnicodeWidthStr::width(rendered.as_str());
+            assert!(cells <= usize::from(width), "width {width}: {rendered}");
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "update-check")]
+    fn update_notice_requires_width_and_state() {
+        // No known update means no notice at any width.
+        assert_eq!(update_notice(None, 100, false), None);
+        // A known update needs room for the notice plus the brand minimum.
+        let ascii = update_notice(Some("9.9.9"), 40, true).unwrap();
+        assert!(ascii.contains("9.9.9"));
+        assert!(!ascii.contains('⬆'));
+        let decorated = update_notice(Some("9.9.9"), 100, false).unwrap();
+        assert!(decorated.contains('⬆'));
+        assert_eq!(update_notice(Some("9.9.9"), 30, true), None);
+    }
+
     #[test]
     fn narrow_terminal_shows_edit_in_footer() {
         let picker = Picker::new(vec![valid_entry()]);
@@ -998,7 +1162,7 @@ mod tests {
         let picker = Picker::new(vec![valid_entry()]);
         let backend = TestBackend::new(40, 12);
         let mut terminal = Terminal::new(backend).unwrap();
-        terminal.draw(|frame| render(frame, &picker)).unwrap();
+        terminal.draw(|frame| render(frame, &picker, None)).unwrap();
         let text = terminal
             .backend()
             .buffer()
