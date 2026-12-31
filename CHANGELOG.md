@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Changed
+
+- OSC 7501 status reports now identify the program as `app=basalt` instead of the generic `app=log`, so Rex and other terminals can group, filter and label Bexe sessions under their own app identity.
+
 ## v0.3.0
 
 Never miss a new Bexe release.

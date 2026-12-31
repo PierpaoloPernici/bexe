@@ -740,7 +740,7 @@ mod tests {
             ReportStatus::Working,
             "Starting Basalt \u{00b7} serving on http://localhost:9000"
         )));
-        assert!(osc_text.contains("\x1b]7501;state=working:app=log:progress=42:msg="));
+        assert!(osc_text.contains("\x1b]7501;state=working:app=basalt:progress=42:msg="));
         assert!(!osc_text.contains("basalt \u{00b7} ready"));
         assert!(osc_text.contains("\x1b]2;basalt \u{00b7} Stopped\x07"));
         assert!(osc_text.contains(&format_status(ReportStatus::Done, "The server stopped")));

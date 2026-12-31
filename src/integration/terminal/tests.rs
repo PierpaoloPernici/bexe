@@ -92,15 +92,15 @@ fn report_formatting_sanitizes_controls_and_bounds_utf8() {
     );
     assert_eq!(
         format_status(ReportStatus::Working, "Loading"),
-        "\x1b]7501;state=working:app=log:msg=TG9hZGluZw==\x1b\\"
+        "\x1b]7501;state=working:app=basalt:msg=TG9hZGluZw==\x1b\\"
     );
     assert_eq!(
         format_status_progress(ReportStatus::Working, Some(42), "Loading"),
-        "\x1b]7501;state=working:app=log:progress=42:msg=TG9hZGluZw==\x1b\\"
+        "\x1b]7501;state=working:app=basalt:progress=42:msg=TG9hZGluZw==\x1b\\"
     );
     assert_eq!(
         format_status_progress(ReportStatus::Working, Some(101), "Loading"),
-        "\x1b]7501;state=working:app=log:msg=TG9hZGluZw==\x1b\\"
+        "\x1b]7501;state=working:app=basalt:msg=TG9hZGluZw==\x1b\\"
     );
 
     let injected = "A\x1b]2;bad\x07B\u{0085}C\u{007f}D";
@@ -202,8 +202,8 @@ fn both_hosts_receive_identical_reports_and_gating() {
     let rex = sequence_for("rex");
     assert_eq!(rex, sequence_for("Orca"));
     let text = String::from_utf8(rex).unwrap();
-    assert!(text.contains("\x1b]7501;state=working:app=log:msg="));
-    assert!(text.contains("\x1b]7501;state=done:app=log:msg="));
+    assert!(text.contains("\x1b]7501;state=working:app=basalt:msg="));
+    assert!(text.contains("\x1b]7501;state=done:app=basalt:msg="));
     assert!(text.contains(&format_status(
         ReportStatus::Working,
         "Starting Basalt \u{00b7} serving on http://localhost:8080"
@@ -271,7 +271,7 @@ fn decode_and_assert_reports(out: &[u8]) -> Vec<(ReportStatus, Option<u8>, Strin
                 _ => {}
             }
         }
-        assert!(body.contains("app=log"));
+        assert!(body.contains("app=basalt"));
         reports.push((state.unwrap(), progress, msg.unwrap()));
     }
     reports

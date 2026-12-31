@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use summary::summarize_session;
 
 pub const NAME: &str = "basalt";
-pub const APP_ID: &str = "log";
+pub const APP_ID: &str = "basalt";
 pub const TITLE_MAX_BYTES: usize = 120;
 pub const MSG_MAX_DECODED: usize = 2048;
 pub const MSG_MAX_ENCODED: usize = 2732;

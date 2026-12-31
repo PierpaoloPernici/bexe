@@ -30,7 +30,7 @@ Set `terminal = "never"` in `bexe.toml` to disable all terminal escape sequences
 
 ## OSC 7501 Program Status Protocol
 
-Every record uses `app=log`, Base64 UTF-8 `msg`, and always includes `state`, `app` and `msg`. Loading reports add `progress` (`0`–`100`) only when a single loading model has a confirmed percentage.
+Every record uses `app=basalt`, Base64 UTF-8 `msg`, and always includes `state`, `app` and `msg`. Loading reports add `progress` (`0`–`100`) only when a single loading model has a confirmed percentage.
 
 | State | When emitted | Example messages |
 | --- | --- | --- |

@@ -112,7 +112,7 @@ existing worker threads and blocking Reqwest clients for background HTTP.
 
 - Use the current terminal only. Require stdout TTY, supported `TERM_PROGRAM` (Rex or
   Orca) and enabled reporting. Never manipulate tabs or windows.
-- Preserve OSC 2 titles and OSC 7501 with `state`, `app=log`, Base64 UTF-8 `msg`. Strip
+- Preserve OSC 2 titles and OSC 7501 with `state`, `app=basalt`, Base64 UTF-8 `msg`. Strip
   controls, bound lengths and deduplicate output.
 - Summarize the full snapshot before Home filtering. Deduplicate adapters and replicas by
   base. Omit ambiguous names, counts and rates. Limit speed-only updates to 1 Hz. Preserve
