@@ -1211,6 +1211,7 @@ fn draw(
                     .set_style(style);
             }
         }
+        let log_palette = log_style::LogPalette::new(color);
         let mut rows = Vec::new();
         let mut seen = 0;
         for (s, &n) in logs.lines.iter().zip(&view.log_rows.heights).rev() {
@@ -1221,33 +1222,17 @@ fn draw(
                 seen += n;
                 continue;
             }
-            let message = s
-                .strip_prefix("[server]")
-                .map(str::trim_start)
-                .or_else(|| {
-                    s.strip_prefix("basalt ")
-                        .and_then(|s| s.split_once(": ").map(|(_, m)| m))
-                })
-                .unwrap_or("");
-            let style = if message.starts_with("error:") || message.starts_with("error ") {
-                tint(theme::ERR)
-            } else if message.starts_with("warning:") || message.starts_with("warn ") {
-                tint(theme::WARN)
-            } else if message.starts_with("ready ") || message.starts_with("loaded ") {
-                tint(theme::OK)
-            } else if s.starts_with("[server]") {
-                muted
-            } else {
-                Style::default()
-            };
-            for part in wrap(s, log_area.width).into_iter().rev() {
+            let styled = log_style::style_line(s, &log_palette);
+            let mut ranges = Vec::with_capacity(n);
+            let mut pos = 0;
+            for part in wrap(s, log_area.width) {
+                let end = pos + part.len();
+                ranges.push((pos, end));
+                pos = end;
+            }
+            for (start, end) in ranges.into_iter().rev() {
                 if seen >= view.offset && rows.len() < height {
-                    let line = if s.starts_with("[server]") && style == muted {
-                        log_line(part, muted, accent, tint(theme::OK))
-                    } else {
-                        Line::styled(part, style)
-                    };
-                    rows.push(ListItem::new(line));
+                    rows.push(ListItem::new(log_style::slice_spans(&styled, start, end)));
                 }
                 seen += 1;
             }
@@ -1368,22 +1353,6 @@ fn meter(
     }
     line.push_span(format!("  {value}"));
     line
-}
-
-fn log_line<'a>(part: &'a str, muted: Style, accent: Style, ok: Style) -> Line<'a> {
-    let mut spans = Vec::new();
-    for token in part.split_inclusive(' ') {
-        let key = token.split_once('=').map(|(key, _)| key);
-        let style = match key {
-            Some("tg") => accent,
-            Some("pp" | "ttft") => Style::default().add_modifier(Modifier::BOLD),
-            Some("acc") => ok,
-            _ if token.trim_end().ends_with("t/s") || token.trim_end().ends_with("tok/s") => accent,
-            _ => muted,
-        };
-        spans.push(Span::styled(token, style));
-    }
-    Line::from(spans)
 }
 
 /// One wrapped height per retained record. Only a width change needs a full reflow.
@@ -2197,23 +2166,6 @@ mod tests {
                 "Tab Logs"
             }));
             view.navigate(KeyCode::Tab.into());
-        }
-    }
-
-    #[test]
-    fn highlights_fields_without_changing_log_text() {
-        let text = "[server] s1 done   pp=100 tg=20 10.1t/s acc=61% ttft=0.2s";
-        let accent = Style::default().fg(Color::Red);
-        let ok = Style::default().fg(Color::Green);
-        let line = log_line(text, Style::default(), accent, ok);
-        assert_eq!(line.to_string(), text);
-        for span in line.spans {
-            match span.content.trim() {
-                "tg=20" | "10.1t/s" => assert_eq!(span.style, accent),
-                "acc=61%" => assert_eq!(span.style, ok),
-                "pp=100" | "ttft=0.2s" => assert!(span.style.add_modifier.contains(Modifier::BOLD)),
-                _ => {}
-            }
         }
     }
 

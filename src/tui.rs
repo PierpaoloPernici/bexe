@@ -4,6 +4,7 @@ mod crystal;
 mod hardware;
 mod history;
 mod home;
+mod log_style;
 mod models;
 mod session;
 mod shortcuts;

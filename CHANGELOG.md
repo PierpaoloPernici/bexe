@@ -10,6 +10,7 @@
 
 ### Changed
 
+- Logs tab now styles Basalt server output with semantic colors matching Basalt's console (dim prefixes and `key=` labels, highlighted model names, startup/ready markers, request outcomes and severity lines), preserved across wrapped rows and respecting `NO_COLOR`.
 - OSC 7501 status reports now identify the program as `app=basalt` instead of the generic `app=log`, so Rex and other terminals can group, filter and label Bexe sessions under their own app identity.
 
 ## v0.3.0
