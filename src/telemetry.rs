@@ -362,23 +362,41 @@ impl Snapshot {
     }
 }
 
-fn sample(client: &Client, url: &str, key: &str) -> Snapshot {
+fn should_stop(shutdown: &mpsc::Receiver<()>) -> bool {
+    !matches!(shutdown.try_recv(), Err(mpsc::TryRecvError::Empty))
+}
+
+fn sample_until_stopped(
+    client: &Client,
+    url: &str,
+    key: &str,
+    shutdown: &mpsc::Receiver<()>,
+) -> Option<Snapshot> {
+    if should_stop(shutdown) {
+        return None;
+    }
     let mut snapshot = Snapshot::default();
     let Ok(response) = client.get(format!("{url}/health")).send() else {
-        return snapshot;
+        return (!should_stop(shutdown)).then_some(snapshot);
     };
     if !matches!(response.status().as_u16(), 200 | 503) {
-        return snapshot;
+        return (!should_stop(shutdown)).then_some(snapshot);
     }
     snapshot.health = response.json().ok();
     if snapshot.health.is_none() {
-        return snapshot;
+        return (!should_stop(shutdown)).then_some(snapshot);
+    }
+    if should_stop(shutdown) {
+        return None;
     }
     if let Ok(response) = authenticate(client.get(format!("{url}/metrics")), key).send() {
         snapshot.unauthorized |= matches!(response.status().as_u16(), 401 | 403);
         if response.status().is_success() {
             snapshot.metrics = response.json().ok()
         }
+    }
+    if should_stop(shutdown) {
+        return None;
     }
     if let Ok(response) = authenticate(client.get(format!("{url}/v1/models")), key).send() {
         snapshot.unauthorized |= matches!(response.status().as_u16(), 401 | 403);
@@ -389,7 +407,13 @@ fn sample(client: &Client, url: &str, key: &str) -> Snapshot {
                 .map(ModelsResponse::into_models);
         }
     }
-    snapshot
+    (!should_stop(shutdown)).then_some(snapshot)
+}
+
+#[cfg(test)]
+fn sample(client: &Client, url: &str, key: &str) -> Snapshot {
+    let (_stop, shutdown) = mpsc::channel();
+    sample_until_stopped(client, url, key, &shutdown).unwrap()
 }
 
 pub struct Monitor {
@@ -412,9 +436,12 @@ impl Monitor {
                 return;
             };
             let Some(url) = url else { return };
-            loop {
-                let _ = send.try_send(sample(&client, &url, &key));
-                if shutdown.recv_timeout(Duration::from_secs(1)).is_ok() {
+            while let Some(snapshot) = sample_until_stopped(&client, &url, &key, &shutdown) {
+                let _ = send.try_send(snapshot);
+                if !matches!(
+                    shutdown.recv_timeout(Duration::from_secs(1)),
+                    Err(mpsc::RecvTimeoutError::Timeout)
+                ) {
                     break;
                 }
             }
@@ -433,9 +460,9 @@ impl Monitor {
 impl Drop for Monitor {
     fn drop(&mut self) {
         let _ = self.stop.send(());
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
-        }
+        // Dropping a JoinHandle detaches it. An in-flight HTTP request must not
+        // delay shutdown or terminal restoration.
+        self.worker.take();
     }
 }
 
@@ -578,6 +605,82 @@ mod tests {
             let _ = send.send(requests);
         });
         (url, receive, handle)
+    }
+
+    #[test]
+    fn drop_detaches_in_flight_request() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (arrived_tx, arrived_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let handle = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let _ = arrived_tx.send(());
+            let _ = release_rx.recv_timeout(Duration::from_secs(5));
+            drop(stream);
+        });
+        let monitor = Monitor::start(Some("127.0.0.1"), port, String::new());
+        arrived_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("monitor request did not reach listener");
+        let started = std::time::Instant::now();
+        drop(monitor);
+        assert!(
+            started.elapsed() < Duration::from_millis(200),
+            "Monitor::drop waited for in-flight HTTP request: {:?}",
+            started.elapsed()
+        );
+        let _ = release_tx.send(());
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn sample_stops_after_shutdown_without_follow_up_requests() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (stop, shutdown) = mpsc::channel();
+        let (arrived_tx, arrived_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let handle = thread::spawn(move || {
+            let mut count = 0usize;
+            let (mut stream, _) = listener.accept().unwrap();
+            count += 1;
+            let mut bytes = Vec::new();
+            let mut buffer = [0; 1024];
+            while !bytes.windows(4).any(|window| window == b"\r\n\r\n") {
+                let read = stream.read(&mut buffer).unwrap();
+                if read == 0 {
+                    break;
+                }
+                bytes.extend_from_slice(&buffer[..read]);
+            }
+            let _ = arrived_tx.send(());
+            let _ = release_rx.recv_timeout(Duration::from_secs(5));
+            let _ = stream.write_all(reply(200, r#"{"status":"ok","loaded":true}"#).as_bytes());
+            drop(stream);
+            let _ = done_rx.recv_timeout(Duration::from_secs(5));
+            listener.set_nonblocking(true).unwrap();
+            while let Ok((stream, _)) = listener.accept() {
+                count += 1;
+                drop(stream);
+            }
+            count
+        });
+        let worker = thread::spawn(move || {
+            let client = crate::update_check::local_client_builder()
+                .timeout(Duration::from_millis(750))
+                .build()
+                .unwrap();
+            let result = sample_until_stopped(&client, &url, "", &shutdown);
+            let _ = done_tx.send(());
+            result
+        });
+        arrived_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        stop.send(()).unwrap();
+        release_tx.send(()).unwrap();
+        assert!(worker.join().unwrap().is_none());
+        assert_eq!(handle.join().unwrap(), 1);
     }
 
     #[test]
