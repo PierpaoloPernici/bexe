@@ -63,18 +63,21 @@ pub fn stop(child: &mut Child, force: bool) -> io::Result<()> {
     child.kill()
 }
 
-/// Keeps a child process's whole tree under control on Windows.
+/// Keeps a child process's whole tree under control.
 ///
-/// `Child::kill` terminates only the direct process, so on Windows the child
-/// is placed in a Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`:
-/// closing the job (on drop, on kill/cancel, or when Bexe itself exits)
-/// terminates every descendant as well. On Unix the process group set by
-/// `isolate` already covers descendants via `killpg`, so this is a no-op.
-/// A failed assignment leaves the guard empty and the caller falls back to
-/// terminating the direct process only.
+/// `Child::kill` terminates only the direct process. On Windows the child is
+/// placed in a Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`: closing
+/// the job (on drop, on kill/cancel, or when Bexe itself exits) terminates
+/// every descendant as well. On Unix the guard records the process group ID
+/// created by `isolate` and sends `SIGKILL` to the group via `killpg` when
+/// closed or dropped, so surviving descendants cannot hold inherited pipes
+/// open. A failed Windows assignment leaves the guard empty and the caller
+/// falls back to terminating the direct process only.
 pub struct ProcessTreeGuard {
     #[cfg(windows)]
     job: windows_sys::Win32::Foundation::HANDLE,
+    #[cfg(unix)]
+    pgid: Option<nix::unistd::Pid>,
 }
 
 impl ProcessTreeGuard {
@@ -113,7 +116,13 @@ impl ProcessTreeGuard {
             }
             Self { job }
         }
-        #[cfg(not(windows))]
+        #[cfg(unix)]
+        {
+            Self {
+                pgid: Some(nix::unistd::Pid::from_raw(child.id() as i32)),
+            }
+        }
+        #[cfg(not(any(windows, unix)))]
         {
             let _ = child;
             Self {}
@@ -122,12 +131,13 @@ impl ProcessTreeGuard {
 }
 
 impl ProcessTreeGuard {
-    /// Terminates the whole process tree now, explicitly. This must be
-    /// called after the main process has been reaped and *before* joining
-    /// the stdout/stderr reader threads: a descendant that inherited the
-    /// pipes keeps them open, so the readers would wait for EOF forever and
-    /// the job would never be closed to kill that descendant. Idempotent;
-    /// `Drop` delegates to it as a safety net.
+    /// Terminates the whole process tree now, explicitly (closing the Job
+    /// Object on Windows or sending `SIGKILL` to the process group via
+    /// `killpg` on Unix). This must be called after the main process has been
+    /// reaped and *before* joining the stdout/stderr reader threads: a
+    /// descendant that inherited the pipes keeps them open, so the readers
+    /// would wait for EOF forever and the guard would never be closed to kill
+    /// that descendant. Idempotent; `Drop` delegates to it as a safety net.
     pub fn close(&mut self) {
         #[cfg(windows)]
         {
@@ -136,10 +146,15 @@ impl ProcessTreeGuard {
                 self.job = std::ptr::null_mut();
             }
         }
+        #[cfg(unix)]
+        {
+            if let Some(pgid) = self.pgid.take() {
+                let _ = nix::sys::signal::killpg(pgid, nix::sys::signal::Signal::SIGKILL);
+            }
+        }
     }
 }
 
-#[cfg(windows)]
 impl Drop for ProcessTreeGuard {
     fn drop(&mut self) {
         self.close();

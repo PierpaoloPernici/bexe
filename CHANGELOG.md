@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- On Unix, closing a child process guard now kills the child's process group (`killpg`), matching Windows Job Object cleanup, so surviving descendants holding stdout or stderr pipes open no longer hang Bexe on exit or configuration validation.
+
 ### Changed
 
 - OSC 7501 status reports now identify the program as `app=basalt` instead of the generic `app=log`, so Rex and other terminals can group, filter and label Bexe sessions under their own app identity.

@@ -505,4 +505,29 @@ mod tests {
         );
         assert!(started.elapsed() < Duration::from_secs(3));
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_validation_terminates_descendant_holding_pipes() {
+        let temporary = tempfile::tempdir().unwrap();
+        let target = temporary.path().join("basalt_config.json");
+        std::fs::write(&target, "{}").unwrap();
+        let script = write_script(
+            temporary.path(),
+            "fake-orphan",
+            "#!/bin/sh\necho '{\"file\":\"x\",\"ok\":true,\"errors\":[]}'\nsleep 30 &\nexit 0\n",
+        );
+        let config = config_with_exe(script);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let started = Instant::now();
+        thread::spawn(move || {
+            let status = run_validation(&config, &target, Duration::from_secs(5));
+            let _ = tx.send(status);
+        });
+        let status = rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("run_validation hung on descendant holding pipes open");
+        assert_eq!(status, ValidationStatus::Valid);
+        assert!(started.elapsed() < Duration::from_secs(3));
+    }
 }
