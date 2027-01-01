@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## v0.3.1
+
+Clean exits on Unix.
+Faster shutdown, stricter alias checks and `app=basalt` status reports.
+
 ### Fixed
 
 - Local configuration parsing now rejects duplicate explicit aliases across base model entries as well as adapter entries.
