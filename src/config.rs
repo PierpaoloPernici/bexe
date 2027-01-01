@@ -6,7 +6,7 @@
 use glob::glob;
 use serde::Deserialize;
 use serde_json::{Map, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use thiserror::Error;
@@ -651,16 +651,21 @@ fn preview_from_value(value: &Value, path: &Path) -> Result<ConfigPreview, Confi
             });
         }
     }
-    for index in adapter_indices {
-        let alias = previews[index].alias.as_deref().unwrap_or_default();
-        if previews.iter().enumerate().any(|(other_index, other)| {
-            other_index != index && other.alias.as_deref() == Some(alias)
-        }) {
+    let mut seen_aliases = HashSet::new();
+    for (index, preview) in previews.iter().enumerate() {
+        if let Some(alias) = preview
+            .alias
+            .as_deref()
+            .filter(|alias| !alias.trim().is_empty())
+            && !seen_aliases.insert(alias)
+        {
             return Err(ConfigError::invalid(
                 path,
                 format!("models[{index}].alias: duplicate alias {alias:?}"),
             ));
         }
+    }
+    for index in adapter_indices {
         let base_alias = previews[index].base.as_deref().unwrap_or_default();
         let Some(candidate) = previews
             .iter()
@@ -1107,6 +1112,43 @@ terminal = "never"
         );
         let err = read_basalt_config(&file).unwrap_err().to_string();
         assert!(err.contains("models[1].alias"), "{err}");
+    }
+
+    #[test]
+    fn duplicate_base_model_aliases_are_rejected_and_omitted_or_distinct_allowed() {
+        let temporary = tempdir().unwrap();
+        let file = temporary.path().join("basalt_config.json");
+
+        // Duplicate explicit alias across two base models
+        write(
+            &file,
+            r#"{"version":2,"models":[{"alias":"A","model":"m1.basalt"},{"alias":"A","model":"m2.basalt"}]}"#,
+        );
+        let err = read_basalt_config(&file).unwrap_err().to_string();
+        assert!(
+            err.contains("models[1].alias") && err.contains("duplicate alias"),
+            "{err}"
+        );
+
+        // Two base models without aliases are still accepted
+        write(
+            &file,
+            r#"{"version":2,"models":[{"model":"m1.basalt"},{"model":"m2.basalt"}]}"#,
+        );
+        let preview = read_basalt_config(&file).unwrap();
+        assert_eq!(preview.models.len(), 2);
+        assert!(preview.models[0].alias.is_none());
+        assert!(preview.models[1].alias.is_none());
+
+        // Two base models with distinct explicit aliases are still accepted
+        write(
+            &file,
+            r#"{"version":2,"models":[{"alias":"A","model":"m1.basalt"},{"alias":"B","model":"m2.basalt"}]}"#,
+        );
+        let preview = read_basalt_config(&file).unwrap();
+        assert_eq!(preview.models.len(), 2);
+        assert_eq!(preview.models[0].alias.as_deref(), Some("A"));
+        assert_eq!(preview.models[1].alias.as_deref(), Some("B"));
     }
 
     #[test]

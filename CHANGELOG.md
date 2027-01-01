@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- Local configuration parsing now rejects duplicate explicit aliases across base model entries as well as adapter entries.
 - Telemetry monitor shutdown now detaches the worker thread instead of waiting for in-flight HTTP requests, and stops polling without issuing follow-up requests after shutdown is signaled.
 - On Unix, closing a child process guard now kills the child's process group (`killpg`), matching Windows Job Object cleanup, so surviving descendants holding stdout or stderr pipes open no longer hang Bexe on exit or configuration validation.
 
