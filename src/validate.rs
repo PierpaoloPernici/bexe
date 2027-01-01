@@ -396,10 +396,27 @@ mod tests {
 
     #[cfg(unix)]
     fn write_script(dir: &Path, name: &str, body: &str) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
+        use std::io::Write;
         let script = dir.join(name);
-        std::fs::write(&script, body).unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Write and chmod the script in a short-lived child process so the
+        // multi-threaded test binary never holds a writable fd to the inode,
+        // preventing concurrent `fork()` calls from triggering Linux ETXTBSY.
+        let mut child = Command::new("sh")
+            .arg("-c")
+            .arg("cat > \"$1\" && chmod 0755 \"$1\"")
+            .arg("_")
+            .arg(&script)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(body.as_bytes())
+            .unwrap();
+        let status = child.wait().unwrap();
+        assert!(status.success());
         script
     }
 

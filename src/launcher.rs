@@ -572,23 +572,13 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn write_orphan_pipe_script(dir: &Path, name: &str) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
-        let script = dir.join(name);
-        std::fs::write(&script, "#!/bin/sh\nsleep 30 &\nexit 0\n").unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        script
-    }
-
-    #[cfg(unix)]
     #[test]
     fn server_drop_terminates_descendant_holding_pipes() {
-        let temp = tempfile::tempdir().unwrap();
-        let script = write_orphan_pipe_script(temp.path(), "orphan-server");
         let (tx, rx) = std::sync::mpsc::channel();
         let started = Instant::now();
         thread::spawn(move || {
-            let mut cmd = Command::new(script);
+            let mut cmd = Command::new("sh");
+            cmd.args(["-c", "sleep 30 &\nexit 0"]);
             let logs = Arc::new(Mutex::new(Logs::default()));
             let mut server = Server::spawn(&mut cmd, &logs).unwrap();
             let deadline = Instant::now() + Duration::from_secs(3);
@@ -613,13 +603,12 @@ mod tests {
     #[test]
     fn run_plain_terminates_descendant_holding_pipes() {
         use crate::integration::terminal::TerminalEnv;
-        let temp = tempfile::tempdir().unwrap();
-        let script = write_orphan_pipe_script(temp.path(), "orphan-plain");
         let (tx, rx) = std::sync::mpsc::channel();
         let started = Instant::now();
         thread::spawn(move || {
             let shutdown = platform::Shutdown::new().unwrap();
-            let mut cmd = Command::new(script);
+            let mut cmd = Command::new("sh");
+            cmd.args(["-c", "sleep 30 &\nexit 0"]);
             let mut osc = Vec::new();
             let mut reports = TerminalReporter::new(
                 TerminalMode::Auto,
