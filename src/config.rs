@@ -653,10 +653,7 @@ fn preview_from_value(value: &Value, path: &Path) -> Result<ConfigPreview, Confi
     }
     let mut seen_aliases = HashSet::new();
     for (index, preview) in previews.iter().enumerate() {
-        if let Some(alias) = preview
-            .alias
-            .as_deref()
-            .filter(|alias| !alias.trim().is_empty())
+        if let Some(alias) = preview.alias.as_deref().filter(|alias| !alias.is_empty())
             && !seen_aliases.insert(alias)
         {
             return Err(ConfigError::invalid(
@@ -1129,6 +1126,25 @@ terminal = "never"
             err.contains("models[1].alias") && err.contains("duplicate alias"),
             "{err}"
         );
+
+        // Duplicate whitespace-only alias across two base models (matches Basalt's `if m[0].alias`)
+        write(
+            &file,
+            r#"{"version":2,"models":[{"alias":" ","model":"m1.basalt"},{"alias":" ","model":"m2.basalt"}]}"#,
+        );
+        let err = read_basalt_config(&file).unwrap_err().to_string();
+        assert!(
+            err.contains("models[1].alias") && err.contains("duplicate alias"),
+            "{err}"
+        );
+
+        // Two base models with empty-string alias are treated as unset, matching Basalt
+        write(
+            &file,
+            r#"{"version":2,"models":[{"alias":"","model":"m1.basalt"},{"alias":"","model":"m2.basalt"}]}"#,
+        );
+        let preview = read_basalt_config(&file).unwrap();
+        assert_eq!(preview.models.len(), 2);
 
         // Two base models without aliases are still accepted
         write(
